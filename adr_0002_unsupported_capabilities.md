@@ -198,6 +198,19 @@ returned segments through local bindings or function arguments.
 **Tests.** Lookup, duplicates, capacity overflow, `restore` truncation across
 nested alternatives, and unchanged cursor semantics.
 
+**Reassessment (#106). Outcome: defer; no implementation.** The current
+examples do not demonstrate the reopening condition. In
+[`examples/todo.zig`](examples/todo.zig), the `/api/todos/:id/toggle` route
+parses the segment once with `onInt(u64)` and passes the resulting value to
+`Store.toggle(id)`. In [`examples/secure_notes.zig`](examples/secure_notes.zig),
+the `/notes/:id` route receives typed `rt.Params` and passes its parsed ID to
+`Notes.remove(owner, id)`. The basic `/users/:id` route documented in
+[`README.md`](README.md) binds the borrowed segment locally. These routes
+express their needs without retaining route values for later name-based lookup.
+Accordingly, the conditional gate is not met; keep the allocation-free
+`onSegment()`/typed-parameter APIs and defer named captures until a concrete
+route shows that local bindings or function arguments are inconvenient.
+
 ### 4.3 Runtime template loading
 
 **Current state.** `template.render` takes `comptime source` and reflects over
