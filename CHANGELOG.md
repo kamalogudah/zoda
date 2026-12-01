@@ -7,6 +7,11 @@ All notable changes to Zoda are recorded here. The format follows
 
 ### Added
 
+- `template.Template.load` reads bounded runtime templates beneath a caller-owned
+  directory using the static-file `openat2` confinement policy. It validates
+  interpolation contexts while loading, returns positioned parse errors, owns
+  parsed text/field nodes until `deinit()`, and renders through the existing
+  typed escaping and `TrustedHtml` rules (#107).
 - `Response.streamBody(status, content_type, response.BodyStream)` and
   `BodyStream.fromReader`: a handler can attach a pull source (file, reader)
   that the transport writes to the socket in 64 KiB chunks instead of

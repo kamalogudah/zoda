@@ -49,6 +49,25 @@ test "typed JSON route uses registered parser" {
     try std.testing.expectEqualStrings("Ada", res.body);
 }
 
+test "confined runtime template loading preserves typed escaping" {
+    if (!zoda.static.supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "views");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "views/page.html", .data = "<h1>{{name}}</h1>" });
+    const result = try zoda.template.Template.load(std.testing.allocator, tmp.dir, "views/page.html", zoda.template.default_max_source_bytes);
+    var tmpl = switch (result) {
+        .template => |value| value,
+        .parse_error => return error.UnexpectedTemplateParseError,
+    };
+    defer tmpl.deinit();
+
+    var res = zoda.response.Response.init(std.testing.allocator);
+    defer res.deinit();
+    try tmpl.render(&res, 200, .{ .name = "<Ada>" });
+    try std.testing.expectEqualStrings("<h1>&lt;Ada&gt;</h1>", res.body);
+}
+
 fn route(ctx: *App.Context, req: *zoda.router.Request, res: *zoda.response.Response) !void {
     if (req.isRoot() and req.isGet()) return res.text(200, "hello from zoda");
     if (req.isLiteral("old")) {

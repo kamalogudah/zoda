@@ -20,7 +20,7 @@ pub const multipart = @import("multipart.zig");
 /// Optional S3-compatible storage: AWS SigV4 signer and put/get/delete client.
 pub const s3 = @import("s3.zig");
 
-/// Embedded HTML templates with typed text interpolation (ADR-0001 Phase 3.5).
+/// Embedded and confined runtime HTML templates with typed text interpolation.
 pub const template = @import("template.zig");
 
 /// Bounded buffering and protocol error mappings (ADR-0001 §3.4).

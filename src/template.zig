@@ -1,8 +1,76 @@
-//! Embedded HTML templates with text-node interpolation (ADR-0001 Phase 3.5).
-//! Pass a source literal or `@embedFile` to `render`. Runtime file loading is
-//! deliberately outside this API.
+//! Embedded and confined runtime HTML templates with text-node interpolation.
 const std = @import("std");
 const response = @import("response.zig");
+const static = @import("static.zig");
+
+pub const default_max_source_bytes: usize = 1 << 20;
+
+pub const ParseError = struct {
+    kind: ParseErrorKind,
+    offset: usize,
+};
+
+pub const ParseErrorKind = enum { invalid_template, unsupported_context };
+
+pub const LoadResult = union(enum) {
+    template: Template,
+    parse_error: ParseError,
+};
+
+const Node = union(enum) {
+    text: struct { start: usize, end: usize },
+    field: struct { start: usize, end: usize, trusted: bool },
+};
+
+fn validRelativePath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/' or std.mem.indexOfScalar(u8, path, 0) != null or std.mem.indexOfScalar(u8, path, '\\') != null) return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
+/// A parsed, owned runtime template. Keep it alive while rendering; `deinit`
+/// releases the source and IR. Load once at startup in production.
+pub const Template = struct {
+    allocator: std.mem.Allocator,
+    source: []u8,
+    nodes: []Node,
+
+    pub fn deinit(self: *Template) void {
+        self.allocator.free(self.nodes);
+        self.allocator.free(self.source);
+        self.* = undefined;
+    }
+
+    /// Loads and validates a template from beneath a confined directory handle.
+    /// No symlink components or path escapes are accepted by the kernel.
+    pub fn load(allocator: std.mem.Allocator, root: std.Io.Dir, relative_path: []const u8, max_source_bytes: usize) anyerror!LoadResult {
+        if (!validRelativePath(relative_path)) return error.InvalidPath;
+        if (relative_path.len > static.max_path_bytes) return error.NameTooLong;
+        const zpath_bytes = try allocator.alloc(u8, relative_path.len + 1);
+        @memcpy(zpath_bytes[0..relative_path.len], relative_path);
+        zpath_bytes[relative_path.len] = 0;
+        const zpath: [:0]u8 = zpath_bytes[0..relative_path.len :0];
+        defer allocator.free(zpath_bytes);
+        const source = try static.readConfined(allocator, root, zpath, max_source_bytes);
+        errdefer allocator.free(source);
+        const parsed = try parse(allocator, source);
+        if (parsed.failure) |failure| {
+            allocator.free(parsed.nodes);
+            allocator.free(source);
+            return .{ .parse_error = failure };
+        }
+        return .{ .template = .{ .allocator = allocator, .source = source, .nodes = parsed.nodes } };
+    }
+
+    /// Renders with the same typed lookup, escaping, and trusted-markup rules
+    /// as the embedded renderer.
+    pub fn render(self: *const Template, res: *response.Response, status_code: u16, data: anytype) RenderError!void {
+        return renderNodes(res, status_code, self.source, self.nodes, data);
+    }
+};
 
 /// Raw markup is accepted only through this explicit type. Construct it only
 /// from reviewed static markup or HTML produced by a trusted sanitizer.
@@ -26,6 +94,10 @@ pub const RenderError = response.OwnedBodyError || error{
 /// escapes text. `{{{name}}}` inserts only a `TrustedHtml` value. Field names
 /// refer to direct fields of a struct. Errors leave `res` unchanged.
 pub fn render(res: *response.Response, status_code: u16, comptime source: []const u8, data: anytype) RenderError!void {
+    return renderSource(res, status_code, source, data);
+}
+
+fn renderSource(res: *response.Response, status_code: u16, source: []const u8, data: anytype) RenderError!void {
     const T = @TypeOf(data);
     comptime if (@typeInfo(T) != .@"struct") @compileError("template data must be a struct");
 
@@ -76,6 +148,70 @@ pub fn render(res: *response.Response, status_code: u16, comptime source: []cons
     const body = try out.toOwnedSlice(res.allocator);
     errdefer res.allocator.free(body);
     try res.replaceOwnedBody(status_code, "text/html; charset=utf-8", body);
+}
+
+fn renderNodes(res: *response.Response, status_code: u16, source: []const u8, nodes: []const Node, data: anytype) RenderError!void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(res.allocator);
+    for (nodes) |node| switch (node) {
+        .text => |span| try appendBounded(&out, res, source[span.start..span.end]),
+        .field => |field| try appendField(&out, res, source[field.start..field.end], data, field.trusted),
+    };
+    const body = try out.toOwnedSlice(res.allocator);
+    errdefer res.allocator.free(body);
+    try res.replaceOwnedBody(status_code, "text/html; charset=utf-8", body);
+}
+
+const Parsed = struct { nodes: []Node, failure: ?ParseError };
+
+fn parse(allocator: std.mem.Allocator, source: []const u8) std.mem.Allocator.Error!Parsed {
+    var nodes: std.ArrayList(Node) = .empty;
+    errdefer nodes.deinit(allocator);
+    var i: usize = 0;
+    var text_start: usize = 0;
+    var raw: ?[]const u8 = null;
+    while (i < source.len) {
+        if (raw) |tag| {
+            if (startsClosingTag(source[i..], tag)) {
+                const end = scanTag(source, i) catch return .{ .nodes = try nodes.toOwnedSlice(allocator), .failure = .{ .kind = .invalid_template, .offset = i } };
+                i = end;
+                raw = null;
+            } else {
+                if (std.mem.startsWith(u8, source[i..], "{{")) return .{ .nodes = try nodes.toOwnedSlice(allocator), .failure = .{ .kind = .unsupported_context, .offset = i } };
+                i += 1;
+            }
+        } else if (std.mem.startsWith(u8, source[i..], "<!--")) {
+            const end_rel = std.mem.indexOf(u8, source[i + 4 ..], "-->") orelse return .{ .nodes = try nodes.toOwnedSlice(allocator), .failure = .{ .kind = .invalid_template, .offset = i } };
+            const end = i + 4 + end_rel + 3;
+            if (std.mem.indexOf(u8, source[i..end], "{{")) |rel| return .{ .nodes = try nodes.toOwnedSlice(allocator), .failure = .{ .kind = .unsupported_context, .offset = i + rel } };
+            i = end;
+        } else if (source[i] == '<') {
+            const end = scanTag(source, i) catch |err| {
+                const offset = if (err == error.UnsupportedContext)
+                    i + (std.mem.indexOf(u8, source[i..], "{{") orelse 0)
+                else
+                    i;
+                return .{ .nodes = try nodes.toOwnedSlice(allocator), .failure = .{ .kind = if (err == error.UnsupportedContext) .unsupported_context else .invalid_template, .offset = offset } };
+            };
+            const tag = source[i..end];
+            if (openingTag(tag, "script")) raw = "script";
+            if (openingTag(tag, "style")) raw = "style";
+            i = end;
+        } else if (std.mem.startsWith(u8, source[i..], "{{")) {
+            if (i > text_start) try nodes.append(allocator, .{ .text = .{ .start = text_start, .end = i } });
+            const trusted = std.mem.startsWith(u8, source[i..], "{{{");
+            const start = i + (if (trusted) @as(usize, 3) else 2);
+            const close = if (trusted) "}}}" else "}}";
+            const rel = std.mem.indexOf(u8, source[start..], close) orelse return .{ .nodes = try nodes.toOwnedSlice(allocator), .failure = .{ .kind = .invalid_template, .offset = i } };
+            if (!validName(source[start .. start + rel])) return .{ .nodes = try nodes.toOwnedSlice(allocator), .failure = .{ .kind = .invalid_template, .offset = start } };
+            try nodes.append(allocator, .{ .field = .{ .start = start, .end = start + rel, .trusted = trusted } });
+            i = start + rel + close.len;
+            text_start = i;
+        } else i += 1;
+    }
+    if (raw != null) return .{ .nodes = try nodes.toOwnedSlice(allocator), .failure = .{ .kind = .invalid_template, .offset = source.len } };
+    if (text_start < source.len) try nodes.append(allocator, .{ .text = .{ .start = text_start, .end = source.len } });
+    return .{ .nodes = try nodes.toOwnedSlice(allocator), .failure = null };
 }
 
 fn appendBounded(out: *std.ArrayList(u8), res: *response.Response, bytes: []const u8) RenderError!void {
@@ -243,4 +379,73 @@ test "render stays within response body limit" {
     defer res.deinit();
     try std.testing.expectError(error.BodyTooLarge, render(&res, 200, "{{x}}", .{ .x = "<" }));
     try std.testing.expect(!res.handled);
+}
+
+test "confined runtime template owns parsed source and renders typed fields" {
+    if (!static.supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "views");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "views/page.html", .data = "<h1>{{title}}</h1><p>{{count}}</p><b>{{{safe}}}</b>" });
+    const loaded = try Template.load(std.testing.allocator, tmp.dir, "views/page.html", default_max_source_bytes);
+    var tmpl = switch (loaded) {
+        .template => |value| value,
+        .parse_error => return error.ExpectedTemplate,
+    };
+    defer tmpl.deinit();
+
+    var res = response.Response.init(std.testing.allocator);
+    defer res.deinit();
+    try tmpl.render(&res, 200, .{
+        .title = "<Ada>",
+        .count = @as(u8, 7),
+        .safe = TrustedHtml.fromTrusted("<em>ok</em>"),
+    });
+    try std.testing.expectEqualStrings("<h1>&lt;Ada&gt;</h1><p>7</p><b><em>ok</em></b>", res.body);
+}
+
+test "runtime template loader reports source offsets and refuses escapes and oversize files" {
+    if (!static.supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad.html", .data = "<p title='{{x}}'>bad</p>" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "large.html", .data = "12345" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "outside.html", .data = "outside" });
+    try tmp.dir.symLink(std.testing.io, "outside.html", "link.html", .{});
+
+    const bad = try Template.load(std.testing.allocator, tmp.dir, "bad.html", 64);
+    try std.testing.expectEqual(@as(usize, 10), bad.parse_error.offset);
+    try std.testing.expectEqual(ParseErrorKind.unsupported_context, bad.parse_error.kind);
+    try std.testing.expectError(error.InvalidPath, Template.load(std.testing.allocator, tmp.dir, "../bad.html", 64));
+    try std.testing.expectError(error.FileTooLarge, Template.load(std.testing.allocator, tmp.dir, "large.html", 4));
+    try std.testing.expectError(error.FileNotFound, Template.load(std.testing.allocator, tmp.dir, "missing.html", 64));
+    try std.testing.expectError(error.SymlinkRefused, Template.load(std.testing.allocator, tmp.dir, "link.html", 64));
+}
+
+test "runtime template contexts and render errors preserve prior responses" {
+    if (!static.supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "page.html", .data = "<p>{{name}}</p>" });
+    const loaded = try Template.load(std.testing.allocator, tmp.dir, "page.html", 64);
+    var tmpl = switch (loaded) {
+        .template => |value| value,
+        .parse_error => return error.ExpectedTemplate,
+    };
+    defer tmpl.deinit();
+
+    var res = response.Response.init(std.testing.allocator);
+    defer res.deinit();
+    try res.text(201, "previous");
+    try std.testing.expectError(error.MissingField, tmpl.render(&res, 200, .{ .other = "x" }));
+    try std.testing.expectEqualStrings("previous", res.body);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "raw.html", .data = "{{{name}}}" });
+    const raw_loaded = try Template.load(std.testing.allocator, tmp.dir, "raw.html", 64);
+    var raw_tmpl = switch (raw_loaded) {
+        .template => |value| value,
+        .parse_error => return error.ExpectedTemplate,
+    };
+    defer raw_tmpl.deinit();
+    try std.testing.expectError(error.UntrustedRawHtml, raw_tmpl.render(&res, 200, .{ .name = "<b>unsafe</b>" }));
+    try std.testing.expectEqualStrings("previous", res.body);
 }

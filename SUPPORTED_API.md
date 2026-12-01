@@ -320,8 +320,14 @@ immutable and alive through app shutdown. See the [README](README.md#host-author
 
 `template.render` escapes HTML text interpolation. `{{{field}}}` requires
 `TrustedHtml.fromTrusted` with reviewed or sanitized markup. Interpolation in
-HTML attributes, URLs, scripts, styles, and comments is rejected. Templates
-are embedded at build time; `zig build watch` rebuilds them after edits.
+HTML attributes, URLs, scripts, styles, and comments is rejected. Embedded
+templates are known at build time; `Template.load` also supports owned runtime
+templates from a confined `Io.Dir` and relative path, with a caller-selected
+source-byte limit. It returns positioned parse errors and the loaded template
+must be released with `deinit()`. Runtime loading uses Linux `openat2`, refuses
+symlinks and path escapes, and fails closed if confinement is unavailable.
+Load once at startup in production; `zig build watch` remains useful for
+embedded templates.
 
 Static files require a caller-owned document-root handle that outlives the app.
 Run `static.checkSupport` at startup. On Linux 5.6+, `openat2` confines opens
@@ -365,8 +371,7 @@ keys, clock, and lifetime have no usable defaults; supply all
 three explicitly.
 
 HTTP/2, native TLS, automatic 405/`Allow`, HEAD-to-GET
-fallback, named captures, a route DSL, and runtime template loading are
-unsupported. Static index-file lookup is opt-in with
+fallback, named captures, and a route DSL are unsupported. Static index-file lookup is opt-in with
 `static.Config.index_file` (default `null`); directory URLs without an index
 fall through, and a slashless directory URL redirects to its trailing-slash
 form when index lookup or listing is configured. Directory listings are

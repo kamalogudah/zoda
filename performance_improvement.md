@@ -151,6 +151,9 @@ measurement.
 
 | Date | Commit | Change | Target | Command | Req/s | Avg latency | Socket errors | Environment |
 |---|---|---|---|---|---|---|---|---|
+| 2026-12-02 | working tree | Confined runtime template loader; not measured: the server did not become reachable during the readiness wait, and the standalone ReleaseFast build timed out under host load | todo `/api/todos` | `wrk -t8 -c128 -d10s` | not measured | not measured | not measured | local, host load |
+| 2026-12-02 | working tree | Confined runtime template loader; not measured: the server did not become reachable during the readiness wait, and the standalone ReleaseFast build timed out under host load | todo `/` | `wrk -t8 -c128 -d10s` | not measured | not measured | not measured | local, host load |
+| 2026-12-02 | working tree | Confined runtime template loader; not measured: the server did not become reachable during the readiness wait, and the standalone ReleaseFast build timed out under host load | todo `/api/todos` | `wrk -t8 -c400 -d10s` | not measured | not measured | not measured | local, host load |
 | 2026-11-04 | `a59d0ff` | Zig 0.17.1 upgrade A/B, round 4/4, ran second: baseline on Zig 0.16.0. Paired rounds within noise; see Current state | demo `zoda serve` `/` | `wrk -t12 -c128 -d30s` | 97,929 | 1.73 ms | none | C |
 | 2026-11-04 | `a59d0ff` + working tree | Zig 0.17.1 upgrade A/B, round 4/4, ran first: `update-zig` branch on Zig 0.17.1. Paired rounds within noise; see Current state | demo `zoda serve` `/` | `wrk -t12 -c128 -d30s` | 115,091 | 1.35 ms | none | D |
 | 2026-11-04 | `a59d0ff` | Zig 0.17.1 upgrade A/B, round 4/4, ran second: baseline on Zig 0.16.0. Paired rounds within noise; see Current state | todo `/api/todos` | `wrk -t8 -c400 -d10s` | 21,423 | 3.36 ms | read 283,415 | C |

@@ -213,11 +213,11 @@ route shows that local bindings or function arguments are inconvenient.
 
 ### 4.3 Runtime template loading
 
-**Current state.** `template.render` takes `comptime source` and reflects over
-the data struct at compile time (`src/template.zig`). Runtime loading falls
-under ADR-0001 Phase 3.5's "later scoped extension".
+**Implemented (#107).** `template.render` retains embedded templates, and
+`Template.load` loads an owned parsed representation from a confined directory
+handle. Static and runtime template reads share the `openat2` confinement path.
 
-**Required.**
+**Contract.**
 
 - Split the parser. Parse the same grammar into an IR made of text, escaped
   fields, and trusted fields. Keep the current comptime entry point as a
@@ -235,9 +235,10 @@ under ADR-0001 Phase 3.5's "later scoped extension".
 - Reload policy. Load once at startup in production. An optional reload in
   development may reuse `src/watch.zig`, but it must be off by default.
 
-**Tests.** Every existing template test also passes through the runtime path,
-and load-time rejection of unsupported contexts is tested. Also test missing
-files, oversize sources, confinement, and freeing on every error path.
+**Tests.** Embedded and runtime renderers share typed lookup and escaping.
+Runtime coverage includes load-time rejection of unsupported contexts,
+positioned parse errors, missing and oversized files, confinement, and cleanup
+on partial load failure.
 
 ## 5. High tier
 

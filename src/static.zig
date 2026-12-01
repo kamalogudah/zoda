@@ -76,7 +76,6 @@ const Io = std.Io;
 const router = @import("router.zig");
 const response = @import("response.zig");
 const http_cache = @import("plugins/http_cache.zig");
-const template = @import("template.zig");
 
 /// Hard upper bound on visible files in a generated directory listing.
 pub const max_listing_entries = 256;
@@ -172,6 +171,32 @@ pub const OpenResult = union(enum) {
 /// before it gets here, but confinement does not depend on that.
 pub fn openBeneath(root: Io.Dir, path: [:0]const u8) Error!OpenResult {
     return if (supported) openLinux(root.handle, path, file_flags) else error.ConfinementUnavailable;
+}
+
+/// Reads a regular file relative to `root` using the same kernel-enforced
+/// confinement as static serving. The returned bytes are owned by `allocator`.
+/// The limit is checked against the open descriptor and during the read.
+pub fn readConfined(allocator: std.mem.Allocator, root: Io.Dir, path: [:0]const u8, max_bytes: usize) anyerror![]u8 {
+    const opened = try openBeneath(root, path);
+    const fd = switch (opened) {
+        .file => |file| file,
+        .miss => |miss| return switch (miss) {
+            .not_found => error.FileNotFound,
+            .symlink => error.SymlinkRefused,
+            .escape => error.PathEscape,
+            .forbidden => error.AccessDenied,
+            .name_too_long => error.NameTooLong,
+        },
+    };
+    defer _ = linux.close(fd);
+    const size = try regularFileSize(fd) orelse return error.NotAFile;
+    if (size > max_bytes) return error.FileTooLarge;
+    if (max_bytes == std.math.maxInt(usize)) return error.FileTooLarge;
+    const scratch = try allocator.alloc(u8, max_bytes + 1);
+    defer allocator.free(scratch);
+    const amount = try readAll(fd, scratch);
+    if (amount > max_bytes) return error.FileTooLarge;
+    return try allocator.dupe(u8, scratch[0..amount]);
 }
 
 /// Probes `openat2` on `root` without opening a file. Returns
@@ -333,7 +358,7 @@ fn serveListing(dir_fd: std.posix.fd_t, config: *const Config, req: *const route
         try appendListingBounded(&out, res, "<li><a href=\"");
         try appendUrlSegment(&out, res, name);
         try appendListingBounded(&out, res, "\">");
-        try template.appendEscapedTextBounded(&out, res, name);
+        try appendListingEscaped(&out, res, name);
         try appendListingBounded(&out, res, "</a></li>");
     }
     try appendListingBounded(&out, res, "</ul>");
@@ -352,6 +377,20 @@ fn serveListing(dir_fd: std.posix.fd_t, config: *const Config, req: *const route
 fn appendListingBounded(out: *std.ArrayList(u8), res: *response.Response, bytes: []const u8) anyerror!void {
     if (out.items.len > res.limits.max_body_bytes or bytes.len > res.limits.max_body_bytes - out.items.len) return error.BodyTooLarge;
     try out.appendSlice(res.allocator, bytes);
+}
+
+fn appendListingEscaped(out: *std.ArrayList(u8), res: *response.Response, bytes: []const u8) anyerror!void {
+    for (bytes) |c| {
+        const replacement: []const u8 = switch (c) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&#39;",
+            else => &.{c},
+        };
+        try appendListingBounded(out, res, replacement);
+    }
 }
 
 fn appendUrlSegment(out: *std.ArrayList(u8), res: *response.Response, segment: []const u8) anyerror!void {

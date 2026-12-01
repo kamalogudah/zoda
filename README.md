@@ -231,10 +231,20 @@ triple braces returns `error.UntrustedRawHtml`. Use this explicit API only for
 static or sanitized HTML.
 
 Interpolation is limited to HTML text nodes. Placeholders in tags and
-attributes (including URLs), comments, `<script>`, or `<style>` return
-`error.UnsupportedContext`. Missing fields return `error.MissingField`;
-malformed placeholders or HTML tags return `error.InvalidTemplate`. Runtime
-file loading and other template engines are later extensions.
+attributes (including URLs), comments, `<script>`, or `<style>` are rejected.
+Missing fields return `error.MissingField`; malformed placeholders or HTML tags
+return `error.InvalidTemplate`.
+
+For runtime-loaded templates, call `zoda.template.Template.load(allocator,
+root_dir, "views/page.html", zoda.template.default_max_source_bytes)`. The
+loader opens the file beneath the supplied directory using the same Linux
+`openat2` confinement as static files (no symlinks or path escapes), enforces
+the byte limit, and validates interpolation contexts before returning. The
+result is either `.template` or `.parse_error` (kind plus byte offset). Render
+with `tmpl.render(res, 200, data)` and release the owned parsed template with
+`deinit()`. Load templates once at startup in production. Runtime
+loading requires the platform's confined-file support; it fails closed when
+that support is unavailable.
 
 The demo serves [`src/page.html`](src/page.html) at `/page?name=...`. The
 development watcher rebuilds when that file changes.
