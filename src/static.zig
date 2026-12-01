@@ -15,6 +15,8 @@
 //! including the last. There is no separate check before the open, so a
 //! concurrent rename or symlink swap cannot redirect it. The opened descriptor
 //! is then inspected with `statx` on the descriptor itself, never by path.
+//! Configured index files are opened with the same `openat2` rules, relative to
+//! the already-open directory descriptor, and read from that opened descriptor.
 //! Before the kernel sees a path, segments are also rejected when they are
 //! empty, `.` or `..`, contain `/`, `\`, or NUL, or (by default) start with `.`.
 //! The request parser already rejects most of these; the check is repeated so
@@ -29,8 +31,9 @@
 //! does nothing, because it only sets an `O_RESOLVE_BENEATH` flag that Linux
 //! does not have.
 //!
-//! Directory listing does not exist. A directory is never served, and there
-//! is no index-file lookup; requests for directories fall through to `next`.
+//! Directories are not served or listed by default. `Config.index_file` may
+//! opt into a single index file, opened relative to the confined directory
+//! descriptor; slashless directory URLs redirect to the slash form.
 //!
 //! Buffered limits. A hit reads the whole file into one response-owned buffer.
 //! A file larger than `Config.max_file_bytes` or the response's
@@ -89,6 +92,9 @@ pub const Config = struct {
     prefix: []const []const u8 = &.{},
     /// Serve files and directories whose name starts with `.`.
     allow_dotfiles: bool = false,
+    /// Optional single-segment index file, opened relative to an already
+    /// confined directory handle. Directory URLs redirect to a trailing slash.
+    index_file: ?[]const u8 = null,
     /// Upper bound on a served file. The response's `max_body_bytes` also
     /// applies; the smaller one wins.
     max_file_bytes: usize = std.math.maxInt(usize),
@@ -194,8 +200,63 @@ pub fn serve(config: *const Config, req: *const router.Request, res: *response.R
     }
 
     var path_buffer: [max_path_bytes + 1]u8 = undefined;
-    const path = relativePath(&path_buffer, remaining[config.prefix.len..], config.allow_dotfiles) orelse return false;
-    return serveFile(config.root, path, .{
+    const target_path_len = std.mem.indexOfScalar(u8, req.target, '?') orelse req.target.len;
+    const trailing_empty = remaining.len > config.prefix.len and remaining[remaining.len - 1].len == 0;
+    const directory_url = trailing_empty or
+        (target_path_len != 0 and req.target[target_path_len - 1] == '/');
+    const tail = remaining[config.prefix.len .. remaining.len - @intFromBool(trailing_empty)];
+    const path = if (tail.len == 0) "." else relativePath(&path_buffer, tail, config.allow_dotfiles) orelse return false;
+    return servePath(config.root, path, directory_url, config, req, res);
+}
+
+fn servePath(root: Io.Dir, path: [:0]const u8, directory_url: bool, config: *const Config, req: *const router.Request, res: *response.Response) !bool {
+    const fd = switch (try openBeneath(root, path)) {
+        .file => |fd| fd,
+        .miss => return false,
+    };
+    defer _ = std.os.linux.close(fd);
+    const mode = try fileMode(fd);
+    if (linux.S.ISREG(mode)) {
+        return serveOpenedFile(fd, path, .{
+            .allow_dotfiles = config.allow_dotfiles,
+            .max_file_bytes = config.max_file_bytes,
+            .cache_control = config.cache_control,
+            .etag = config.etag,
+        }, req, res);
+    }
+    if (!linux.S.ISDIR(mode)) {
+        return false;
+    }
+    if (!directory_url and config.index_file != null) {
+        const target = req.target;
+        const query_at = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
+        var redirect = try res.allocator.alloc(u8, query_at + 1 + target.len - query_at);
+        defer res.allocator.free(redirect);
+        @memcpy(redirect[0..query_at], target[0..query_at]);
+        redirect[query_at] = '/';
+        @memcpy(redirect[query_at + 1 ..], target[query_at..]);
+        try res.redirectPath(.permanent_redirect, redirect);
+        return true;
+    }
+    const index_name = config.index_file orelse {
+        return false;
+    };
+    if (!segmentAllowed(index_name, config.allow_dotfiles)) {
+        return false;
+    }
+    var index_name_buffer: [max_path_bytes + 1]u8 = undefined;
+    const checked_index_name = checkedPath(&index_name_buffer, index_name, config.allow_dotfiles) orelse {
+        return false;
+    };
+    const index = openBeneath(.{ .handle = fd }, checked_index_name) catch |err| {
+        return err;
+    };
+    const index_fd = switch (index) {
+        .file => |index_fd| index_fd,
+        .miss => return false,
+    };
+    defer _ = std.os.linux.close(index_fd);
+    return serveOpenedFile(index_fd, index_name, .{
         .allow_dotfiles = config.allow_dotfiles,
         .max_file_bytes = config.max_file_bytes,
         .cache_control = config.cache_control,
@@ -237,7 +298,16 @@ fn serveFile(
         .miss => return false,
     };
     defer _ = std.os.linux.close(fd);
+    return serveOpenedFile(fd, path, options, req, res);
+}
 
+fn serveOpenedFile(
+    fd: std.posix.fd_t,
+    path: []const u8,
+    options: SendOptions,
+    req: *const router.Request,
+    res: *response.Response,
+) !bool {
     const size = (try regularFileSize(fd)) orelse return false;
     const limit = @min(options.max_file_bytes, res.limits.max_body_bytes);
     if (size > limit) return error.BodyTooLarge;
@@ -405,6 +475,8 @@ pub fn classifyOpenErrno(e: linux.E) Error!Miss {
 
 /// Size of the open file, or null when it is not a regular file.
 fn regularFileSize(fd: std.posix.fd_t) Error!?u64 {
+    const mode = try fileMode(fd);
+    if (!linux.S.ISREG(mode)) return null;
     var stx: linux.Statx = undefined;
     const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .SIZE = true }, &stx);
     switch (linux.errno(rc)) {
@@ -414,8 +486,20 @@ fn regularFileSize(fd: std.posix.fd_t) Error!?u64 {
         else => return error.Unexpected,
     }
     if (!stx.mask.TYPE or !stx.mask.SIZE) return error.Unexpected;
-    if (!linux.S.ISREG(stx.mode)) return null;
     return stx.size;
+}
+
+fn fileMode(fd: std.posix.fd_t) Error!u16 {
+    var stx: linux.Statx = undefined;
+    const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .NOMEM => return error.SystemResources,
+        .IO => return error.InputOutput,
+        else => return error.Unexpected,
+    }
+    if (!stx.mask.TYPE) return error.Unexpected;
+    return stx.mode;
 }
 
 /// Reads from offset 0 until `buffer` is full or end of file.
@@ -474,7 +558,7 @@ const probe_route = struct {
 ///     secret.txt                 outside the root
 ///     outside/file.txt           outside the root
 ///     root/hello.txt, page.html, style.css, blob.bin, empty.txt
-///     root/sub/nested.json
+///     root/sub/nested.json, root/sub/index.html
 ///     root/.env, root/.hidden/a.txt
 ///     root/link_inside  -> hello.txt          (symlink within the root)
 ///     root/link_outside -> ../secret.txt
@@ -494,7 +578,10 @@ const Tree = struct {
         try d.writeFile(io, .{ .sub_path = "secret.txt", .data = secret });
         try d.createDirPath(io, "outside");
         try d.writeFile(io, .{ .sub_path = "outside/file.txt", .data = secret });
+        try d.writeFile(io, .{ .sub_path = "outside/index.html", .data = secret });
         try d.createDirPath(io, "root/sub");
+        try d.createDirPath(io, "root/badindex");
+        try d.createDirPath(io, "root/emptydir");
         try d.createDirPath(io, "root/.hidden");
         try d.writeFile(io, .{ .sub_path = "root/hello.txt", .data = "hello" });
         try d.writeFile(io, .{ .sub_path = "root/page.html", .data = "<p>hi</p>" });
@@ -502,6 +589,9 @@ const Tree = struct {
         try d.writeFile(io, .{ .sub_path = "root/blob.bin", .data = "\x00\x01" });
         try d.writeFile(io, .{ .sub_path = "root/empty.txt", .data = "" });
         try d.writeFile(io, .{ .sub_path = "root/sub/nested.json", .data = "{}" });
+        try d.writeFile(io, .{ .sub_path = "root/index.html", .data = "<h1>root index</h1>" });
+        try d.writeFile(io, .{ .sub_path = "root/sub/index.html", .data = "<h1>sub index</h1>" });
+        try d.writeFile(io, .{ .sub_path = "root/sub/.index.html", .data = "<h1>hidden index</h1>" });
         try d.writeFile(io, .{ .sub_path = "root/.env", .data = secret });
         try d.writeFile(io, .{ .sub_path = "root/.hidden/a.txt", .data = "dot" });
         try d.symLink(io, "hello.txt", "root/link_inside", .{});
@@ -509,6 +599,7 @@ const Tree = struct {
         try d.symLink(io, "/etc/passwd", "root/link_abs", .{});
         try d.symLink(io, "../outside", "root/dir_outside", .{ .is_directory = true });
         try d.symLink(io, "sub", "root/dir_inside", .{ .is_directory = true });
+        try d.symLink(io, "../hello.txt", "root/badindex/index.html", .{});
         const root = try d.openDir(io, "root", .{});
         errdefer root.close(io);
         const rc = linux.mknodat(root.handle, "fifo", linux.S.IFIFO | 0o600, 0);
@@ -643,7 +734,7 @@ test "misses call next with the request unchanged" {
     try testing.expectEqual(@as(usize, 1), probe_route.runs);
 }
 
-test "directories are never listed or served" {
+test "directories without configured index files fall through" {
     if (!supported) return error.SkipZigTest;
     var tree = try Tree.init();
     defer tree.deinit();
@@ -657,6 +748,62 @@ test "directories are never listed or served" {
     }
     // The root handle itself is a directory, not a file.
     try testing.expect(relativePath(undefined, &.{}, false) == null);
+}
+
+test "configured index files are served from the confined directory handle" {
+    if (!supported) return error.SkipZigTest;
+    var tree = try Tree.init();
+    defer tree.deinit();
+
+    const config: Config = .{ .root = tree.root, .index_file = "index.html" };
+    var app = try initApp(&.{middleware(TestApp, &config)}, .{});
+    defer app.deinit();
+
+    try expectHit(&app, "/sub/", "<h1>sub index</h1>", "text/html; charset=utf-8");
+    try expectHit(&app, "/", "<h1>root index</h1>", "text/html; charset=utf-8");
+
+    probe_route.reset();
+    var redirected = try dispatchTarget(&app, .get, "/sub?x=1");
+    defer redirected.deinit();
+    try testing.expectEqual(@as(u16, 308), redirected.status_code);
+    try testing.expectEqualStrings("/sub/?x=1", (try redirected.getHeaderOne("location")).?);
+
+    probe_route.reset();
+    try expectMiss(dispatchTarget(&app, .get, "/badindex/"));
+    probe_route.reset();
+    try expectMiss(dispatchTarget(&app, .get, "/missing/"));
+    probe_route.reset();
+    try expectMiss(dispatchTarget(&app, .get, "/emptydir/"));
+}
+
+test "index files obey dotfile and byte limits" {
+    if (!supported) return error.SkipZigTest;
+    var tree = try Tree.init();
+    defer tree.deinit();
+
+    const hidden: Config = .{ .root = tree.root, .index_file = ".index.html" };
+    var hidden_app = try initApp(&.{middleware(TestApp, &hidden)}, .{});
+    defer hidden_app.deinit();
+    probe_route.reset();
+    try expectMiss(dispatchTarget(&hidden_app, .get, "/sub/"));
+
+    const shown: Config = .{ .root = tree.root, .index_file = ".index.html", .allow_dotfiles = true };
+    var shown_app = try initApp(&.{middleware(TestApp, &shown)}, .{});
+    defer shown_app.deinit();
+    try expectHit(&shown_app, "/sub/", "<h1>hidden index</h1>", "text/html; charset=utf-8");
+
+    const limited: Config = .{ .root = tree.root, .index_file = "index.html", .max_file_bytes = 5 };
+    var limited_app = try initApp(&.{middleware(TestApp, &limited)}, .{});
+    defer limited_app.deinit();
+    try testing.expectError(error.BodyTooLarge, dispatchTarget(&limited_app, .get, "/sub/"));
+
+    var arena = try request.parseOriginForm(testing.allocator, .default, "/sub/");
+    defer arena.deinit();
+    var req = arena.requestView(.get);
+    var small_response = response.Response.initWithLimits(testing.allocator, .{ .max_body_bytes = 4 });
+    defer small_response.deinit();
+    const response_limited: Config = .{ .root = tree.root, .index_file = "index.html" };
+    try testing.expectError(error.BodyTooLarge, serve(&response_limited, &req, &small_response));
 }
 
 test "symlinks are rejected in every component, inside or outside the root" {
@@ -857,6 +1004,7 @@ test "a concurrent symlink swap never redirects an open outside the root" {
     // then open through the symlink.
     try tree.root.createDirPath(io, "swap");
     try tree.root.writeFile(io, .{ .sub_path = "swap/file.txt", .data = "inside" });
+    try tree.root.writeFile(io, .{ .sub_path = "swap/index.html", .data = "inside index" });
     try tree.root.symLink(io, "../outside", "alt", .{ .is_directory = true });
 
     const Swapper = struct {
@@ -874,7 +1022,7 @@ test "a concurrent symlink swap never redirects an open outside the root" {
     var swapper: Swapper = .{ .root = tree.root.handle };
     const thread = try std.Thread.spawn(.{}, Swapper.run, .{&swapper});
 
-    const config: Config = .{ .root = tree.root };
+    const config: Config = .{ .root = tree.root, .index_file = "index.html" };
     var app = try initApp(&.{middleware(TestApp, &config)}, .{});
     defer app.deinit();
 
@@ -897,6 +1045,10 @@ test "a concurrent symlink swap never redirects an open outside the root" {
             try testing.expectEqualStrings("inside", sent.body);
             served += 1;
         }
+        var index = try dispatchTarget(&app, .get, "/swap/");
+        try testing.expect(std.mem.indexOf(u8, index.body, secret) == null);
+        if (index.status_code == 200) try testing.expectEqualStrings("inside index", index.body);
+        index.deinit();
     }
     swapper.stop.store(true, .release);
     thread.join();

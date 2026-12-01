@@ -365,8 +365,11 @@ keys, clock, and lifetime have no usable defaults; supply all
 three explicitly.
 
 HTTP/2, native TLS, automatic 405/`Allow`, HEAD-to-GET
-fallback, named captures, a route DSL, runtime template loading, directory
-listing, and index-file lookup are unsupported. HTTP/2 and TLS can terminate
+fallback, named captures, a route DSL, runtime template loading, and directory
+listing are unsupported. Static index-file lookup is opt-in with
+`static.Config.index_file` (default `null`); directory URLs without an index
+fall through, and a slashless directory URL redirects to its trailing-slash
+form when index lookup is configured. HTTP/2 and TLS can terminate
 at a reverse proxy that forwards HTTP/1.1. Response bodies can be streamed with
 `Response.streamBody` ([ADR-0003](adr_0003_response_streaming.md)); `static.zig`
 does not use it and there is no `Range` support. HTTP/2 requires a new transport decision and integration

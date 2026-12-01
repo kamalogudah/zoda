@@ -97,10 +97,11 @@ routing section, and `PLUGINS.md` if the feature ships as a plugin.
 
 ### 3.2 Index-file lookup
 
-**Current state.** `src/static.zig` serves regular files only. A request for a
-directory falls through to `next` (`static.zig` module doc). Opens are confined
-and refuse symlinks, and tests cover swap races between a directory and a
-symlink.
+**Current state.** `src/static.zig` serves regular files and can optionally
+serve one configured index file for a directory. The default is no index file;
+directories fall through. Directory URLs redirect to the slash form when index
+lookup is configured. Index files are opened relative to the already-open
+confined directory descriptor, and symlinks are refused.
 
 **Required.**
 

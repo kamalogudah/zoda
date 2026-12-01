@@ -713,15 +713,20 @@ defer app.deinit();
 - A hit writes a 200 with a content type chosen by extension and
   `X-Content-Type-Options: nosniff`, and does not call `next`, so the route
   never runs. Everything else calls `next` with the request unchanged: other
-  methods, paths outside the prefix, missing files, directories, symlinks,
-  dotfiles, and special files such as FIFOs.
+  methods, paths outside the prefix, missing files, directories without a
+  matching configured index file, symlinks, dotfiles, and special files such as
+  FIFOs.
 - Files are opened with Linux `openat2` and
   `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, so the kernel refuses `..` escapes,
   absolute paths, and symlinks in any path component in the same call that
   opens the file. There is no check-then-open race. Encoded traversal such as
   `%2e%2e` or `..%2F` is rejected earlier, by the request parser, with 400.
-- Directory listing is not implemented, and directories are never served.
-  There is no index-file lookup.
+- Directories fall through by default. Set `index_file = "index.html"` to
+  serve that single file for directory URLs; `/dir` redirects to `/dir/`, and
+  `/dir/` serves the index only if it exists. The index is opened relative to
+  the already-confined directory handle with symlinks refused. Hidden-file,
+  `max_file_bytes`, and response-body limits apply to it too. Directory
+  listings are not implemented.
 - Dotfiles (`.env`, `.git/…`) are hidden unless `allow_dotfiles = true`.
 - Files are buffered. A file larger than `max_file_bytes` or the 1 MiB
   response limit fails with `error.BodyTooLarge`, which the transport answers
