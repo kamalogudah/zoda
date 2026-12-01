@@ -365,11 +365,18 @@ keys, clock, and lifetime have no usable defaults; supply all
 three explicitly.
 
 HTTP/2, native TLS, automatic 405/`Allow`, HEAD-to-GET
-fallback, named captures, a route DSL, runtime template loading, and directory
-listing are unsupported. Static index-file lookup is opt-in with
+fallback, named captures, a route DSL, and runtime template loading are
+unsupported. Static index-file lookup is opt-in with
 `static.Config.index_file` (default `null`); directory URLs without an index
 fall through, and a slashless directory URL redirects to its trailing-slash
-form when index lookup is configured. HTTP/2 and TLS can terminate
+form when index lookup or listing is configured. Directory listings are
+opt-in with `static.Config.listing` (default `false`) and require
+`listing_io = io`. They disclose file names, include only regular files that
+pass static eligibility checks (including the configured dotfile rule), and cap output at 256 entries / the effective
+response body limit. A directory exceeding either limit, or a scan exceeding
+4096 entries, fails closed with `error.BodyTooLarge` (generic 500). Entries are
+deterministically sorted; displayed names are HTML-escaped and link segments
+are percent-encoded. HTTP/2 and TLS can terminate
 at a reverse proxy that forwards HTTP/1.1. Response bodies can be streamed with
 `Response.streamBody` ([ADR-0003](adr_0003_response_streaming.md)); `static.zig`
 does not use it and there is no `Range` support. HTTP/2 requires a new transport decision and integration

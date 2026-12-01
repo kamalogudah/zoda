@@ -34,6 +34,11 @@
 //! Directories are not served or listed by default. `Config.index_file` may
 //! opt into a single index file, opened relative to the confined directory
 //! descriptor; slashless directory URLs redirect to the slash form.
+//! `Config.listing` opts into a deterministic HTML listing when no index was
+//! served. Listings require `listing_io`, omit entries that cannot be opened as
+//! regular eligible files, and fail with `error.BodyTooLarge` above 256 visible
+//! entries, after scanning 4096 entries, or on response-size overflow. Listings
+//! disclose file names and must be enabled deliberately.
 //!
 //! Buffered limits. A hit reads the whole file into one response-owned buffer.
 //! A file larger than `Config.max_file_bytes` or the response's
@@ -71,6 +76,12 @@ const Io = std.Io;
 const router = @import("router.zig");
 const response = @import("response.zig");
 const http_cache = @import("plugins/http_cache.zig");
+const template = @import("template.zig");
+
+/// Hard upper bound on visible files in a generated directory listing.
+pub const max_listing_entries = 256;
+/// Bounds directory scans even when the directory contains only filtered items.
+pub const max_listing_scan_entries = 4096;
 
 /// True where confinement is implemented. Elsewhere every request that would
 /// open a file fails with `error.ConfinementUnavailable`.
@@ -95,6 +106,13 @@ pub const Config = struct {
     /// Optional single-segment index file, opened relative to an already
     /// confined directory handle. Directory URLs redirect to a trailing slash.
     index_file: ?[]const u8 = null,
+    /// Generate a bounded listing when no usable configured index file is
+    /// found. Listings disclose file names; keep disabled unless intentional.
+    listing: bool = false,
+    /// Required only when `listing` is enabled. The standard directory
+    /// iterator needs an Io implementation; static serving otherwise uses
+    /// direct Linux syscalls and has no implicit global Io backend.
+    listing_io: ?Io = null,
     /// Upper bound on a served file. The response's `max_body_bytes` also
     /// applies; the smaller one wins.
     max_file_bytes: usize = std.math.maxInt(usize),
@@ -227,7 +245,7 @@ fn servePath(root: Io.Dir, path: [:0]const u8, directory_url: bool, config: *con
     if (!linux.S.ISDIR(mode)) {
         return false;
     }
-    if (!directory_url and config.index_file != null) {
+    if (!directory_url and (config.index_file != null or config.listing)) {
         const target = req.target;
         const query_at = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
         var redirect = try res.allocator.alloc(u8, query_at + 1 + target.len - query_at);
@@ -239,29 +257,112 @@ fn servePath(root: Io.Dir, path: [:0]const u8, directory_url: bool, config: *con
         return true;
     }
     const index_name = config.index_file orelse {
-        return false;
+        return if (config.listing) try serveListing(fd, config, req, res) else false;
     };
     if (!segmentAllowed(index_name, config.allow_dotfiles)) {
-        return false;
+        return if (config.listing) try serveListing(fd, config, req, res) else false;
     }
     var index_name_buffer: [max_path_bytes + 1]u8 = undefined;
     const checked_index_name = checkedPath(&index_name_buffer, index_name, config.allow_dotfiles) orelse {
-        return false;
+        return if (config.listing) try serveListing(fd, config, req, res) else false;
     };
     const index = openBeneath(.{ .handle = fd }, checked_index_name) catch |err| {
         return err;
     };
     const index_fd = switch (index) {
         .file => |index_fd| index_fd,
-        .miss => return false,
+        .miss => return if (config.listing) try serveListing(fd, config, req, res) else false,
     };
     defer _ = std.os.linux.close(index_fd);
-    return serveOpenedFile(index_fd, index_name, .{
+    const served = try serveOpenedFile(index_fd, index_name, .{
         .allow_dotfiles = config.allow_dotfiles,
         .max_file_bytes = config.max_file_bytes,
         .cache_control = config.cache_control,
         .etag = config.etag,
     }, req, res);
+    if (served or !config.listing) return served;
+    return try serveListing(fd, config, req, res);
+}
+
+fn serveListing(dir_fd: std.posix.fd_t, config: *const Config, req: *const router.Request, res: *response.Response) !bool {
+    if (!config.listing) return false;
+    const io = config.listing_io orelse return error.DirectoryListingIoRequired;
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| res.allocator.free(name);
+        names.deinit(res.allocator);
+    }
+    var iterator = (Io.Dir{ .handle = dir_fd }).iterate();
+    var scanned: usize = 0;
+    while (try iterator.next(io)) |entry| {
+        scanned += 1;
+        if (scanned > max_listing_scan_entries) return error.BodyTooLarge;
+        if (!segmentAllowed(entry.name, config.allow_dotfiles)) continue;
+        // Entry.kind is only a hint; open beneath the already-open directory
+        // and inspect the descriptor so symlinks and special files are omitted.
+        var name_buf: [max_path_bytes + 1]u8 = undefined;
+        const checked = checkedPath(&name_buf, entry.name, config.allow_dotfiles) orelse continue;
+        const opened = try openBeneath(.{ .handle = dir_fd }, checked);
+        const child_fd = switch (opened) {
+            .file => |child_fd| child_fd,
+            .miss => continue,
+        };
+        const size = regularFileSize(child_fd) catch |err| {
+            _ = linux.close(child_fd);
+            return err;
+        };
+        _ = linux.close(child_fd);
+        if (size == null or size.? > @min(config.max_file_bytes, res.limits.max_body_bytes)) continue;
+        if (names.items.len == max_listing_entries) return error.BodyTooLarge;
+        const name_copy = try res.allocator.dupe(u8, entry.name);
+        names.append(res.allocator, name_copy) catch |err| {
+            res.allocator.free(name_copy);
+            return err;
+        };
+    }
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(res.allocator);
+    try appendListingBounded(&out, res, "<!doctype html><meta charset=\"utf-8\"><title>Directory listing</title><ul>");
+    for (names.items) |name| {
+        try appendListingBounded(&out, res, "<li><a href=\"");
+        try appendUrlSegment(&out, res, name);
+        try appendListingBounded(&out, res, "\">");
+        try template.appendEscapedTextBounded(&out, res, name);
+        try appendListingBounded(&out, res, "</a></li>");
+    }
+    try appendListingBounded(&out, res, "</ul>");
+    const body = try out.toOwnedSlice(res.allocator);
+    errdefer res.allocator.free(body);
+    try res.replaceOwnedBody(200, "text/html; charset=utf-8", body);
+    try res.setHeader("X-Content-Type-Options", "nosniff");
+    if (config.cache_control) |policy| try http_cache.setCacheControl(req, res, policy);
+    if (config.etag) {
+        try http_cache.setBodyETag(res);
+        _ = try http_cache.evaluate(req, res);
+    }
+    return true;
+}
+
+fn appendListingBounded(out: *std.ArrayList(u8), res: *response.Response, bytes: []const u8) anyerror!void {
+    if (out.items.len > res.limits.max_body_bytes or bytes.len > res.limits.max_body_bytes - out.items.len) return error.BodyTooLarge;
+    try out.appendSlice(res.allocator, bytes);
+}
+
+fn appendUrlSegment(out: *std.ArrayList(u8), res: *response.Response, segment: []const u8) anyerror!void {
+    const hex = "0123456789ABCDEF";
+    for (segment) |c| {
+        if (std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "-._~", c) != null) {
+            try appendListingBounded(out, res, &.{c});
+        } else {
+            try appendListingBounded(out, res, &.{ '%', hex[c >> 4], hex[c & 0x0f] });
+        }
+    }
 }
 
 /// Writes the regular file at `path` beneath `root` as a 200 response from a
@@ -588,6 +689,7 @@ const Tree = struct {
         try d.writeFile(io, .{ .sub_path = "root/style.css", .data = "p{}" });
         try d.writeFile(io, .{ .sub_path = "root/blob.bin", .data = "\x00\x01" });
         try d.writeFile(io, .{ .sub_path = "root/empty.txt", .data = "" });
+        try d.writeFile(io, .{ .sub_path = "root/bad<&\"' name.txt", .data = "hostile name" });
         try d.writeFile(io, .{ .sub_path = "root/sub/nested.json", .data = "{}" });
         try d.writeFile(io, .{ .sub_path = "root/index.html", .data = "<h1>root index</h1>" });
         try d.writeFile(io, .{ .sub_path = "root/sub/index.html", .data = "<h1>sub index</h1>" });
@@ -748,6 +850,71 @@ test "directories without configured index files fall through" {
     }
     // The root handle itself is a directory, not a file.
     try testing.expect(relativePath(undefined, &.{}, false) == null);
+}
+
+test "opt-in listings are sorted, escaped, encoded, and omit unservable entries" {
+    if (!supported) return error.SkipZigTest;
+    var tree = try Tree.init();
+    defer tree.deinit();
+    const config: Config = .{ .root = tree.root, .listing = true, .listing_io = testing.io };
+    var app = try initApp(&.{middleware(TestApp, &config)}, .{});
+    defer app.deinit();
+
+    var first = try dispatchTarget(&app, .get, "/");
+    defer first.deinit();
+    try testing.expectEqual(@as(u16, 200), first.status_code);
+    try testing.expectEqualStrings("text/html; charset=utf-8", first.content_type);
+    try testing.expect(std.mem.indexOf(u8, first.body, "bad%3C%26%22%27%20name.txt\">bad&lt;&amp;&quot;&#39; name.txt</a>") != null);
+    try testing.expect(std.mem.indexOf(u8, first.body, ".env") == null);
+    try testing.expect(std.mem.indexOf(u8, first.body, "link_inside") == null);
+    try testing.expect(std.mem.indexOf(u8, first.body, "fifo") == null);
+    try testing.expect((std.mem.indexOf(u8, first.body, "<a href=\"empty.txt\"") orelse unreachable) < (std.mem.indexOf(u8, first.body, "<a href=\"hello.txt\"") orelse unreachable));
+
+    var second = try dispatchTarget(&app, .get, "/");
+    defer second.deinit();
+    try testing.expectEqualStrings(first.body, second.body);
+
+    const fallback: Config = .{ .root = tree.root, .index_file = "missing.html", .listing = true, .listing_io = testing.io };
+    var fallback_app = try initApp(&.{middleware(TestApp, &fallback)}, .{});
+    defer fallback_app.deinit();
+    var empty_listing = try dispatchTarget(&fallback_app, .get, "/emptydir/");
+    defer empty_listing.deinit();
+    try testing.expectEqualStrings("<!doctype html><meta charset=\"utf-8\"><title>Directory listing</title><ul></ul>", empty_listing.body);
+
+    const indexed: Config = .{ .root = tree.root, .index_file = "index.html", .listing = true, .listing_io = testing.io };
+    var indexed_app = try initApp(&.{middleware(TestApp, &indexed)}, .{});
+    defer indexed_app.deinit();
+    var index_response = try dispatchTarget(&indexed_app, .get, "/");
+    defer index_response.deinit();
+    try testing.expectEqualStrings("<h1>root index</h1>", index_response.body);
+}
+
+test "listings fail closed when Io is missing or bounds are exceeded" {
+    if (!supported) return error.SkipZigTest;
+    var tree = try Tree.init();
+    defer tree.deinit();
+
+    const no_io: Config = .{ .root = tree.root, .listing = true };
+    var no_io_app = try initApp(&.{middleware(TestApp, &no_io)}, .{});
+    defer no_io_app.deinit();
+    try testing.expectError(error.DirectoryListingIoRequired, dispatchTarget(&no_io_app, .get, "/"));
+
+    const bounded: Config = .{ .root = tree.root, .listing = true, .listing_io = testing.io };
+    var app = try initApp(&.{middleware(TestApp, &bounded)}, .{});
+    defer app.deinit();
+    var small = response.Response.initWithLimits(testing.allocator, .{ .max_body_bytes = 32 });
+    defer small.deinit();
+    var arena = try request.parseOriginForm(testing.allocator, .default, "/");
+    defer arena.deinit();
+    var req = arena.requestView(.get);
+    try testing.expectError(error.BodyTooLarge, serve(&bounded, &req, &small));
+
+    for (0..max_listing_entries + 1) |i| {
+        const name = try std.fmt.allocPrint(testing.allocator, "entry-{d:0>3}.txt", .{i});
+        defer testing.allocator.free(name);
+        try tree.root.writeFile(testing.io, .{ .sub_path = name, .data = "x" });
+    }
+    try testing.expectError(error.BodyTooLarge, dispatchTarget(&app, .get, "/"));
 }
 
 test "configured index files are served from the confined directory handle" {

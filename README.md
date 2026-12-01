@@ -726,7 +726,16 @@ defer app.deinit();
   `/dir/` serves the index only if it exists. The index is opened relative to
   the already-confined directory handle with symlinks refused. Hidden-file,
   `max_file_bytes`, and response-body limits apply to it too. Directory
-  listings are not implemented.
+  Listings are off by default. To enable one, set `listing = true` and provide
+  `listing_io = io` in the config. A listing is generated only when no usable
+  configured index file was served. It contains at most 256 files; directories
+  with more entries fail closed with `error.BodyTooLarge` (generic 500), as do
+  listings exceeding the response body limit. Scans stop after 4096 directory
+  entries and fail the same way. Names are sorted, HTML-escaped, and URL-
+  encoded. Dotfiles follow `allow_dotfiles`; symlinks and special files are
+  omitted. **Listings
+  disclose file names**; enable them only for document roots where that
+  disclosure is intentional.
 - Dotfiles (`.env`, `.git/…`) are hidden unless `allow_dotfiles = true`.
 - Files are buffered. A file larger than `max_file_bytes` or the 1 MiB
   response limit fails with `error.BodyTooLarge`, which the transport answers

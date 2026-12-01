@@ -171,6 +171,11 @@ fn appendEscaped(out: *std.ArrayList(u8), res: *response.Response, bytes: []cons
     }
 }
 
+/// Bounded variant for response generators that share template text escaping.
+pub fn appendEscapedTextBounded(out: *std.ArrayList(u8), res: *response.Response, bytes: []const u8) RenderError!void {
+    try appendEscaped(out, res, bytes);
+}
+
 test "embedded page escapes hostile text and permits explicit trusted markup" {
     var res = response.Response.init(std.testing.allocator);
     defer res.deinit();

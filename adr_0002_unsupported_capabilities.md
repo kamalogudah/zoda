@@ -121,22 +121,22 @@ still pass with lookup enabled.
 
 ### 3.3 Directory listing
 
-**Required, on top of §3.2.**
+**Implemented.** `static.Config.listing` defaults to `false`. When enabled and
+no usable configured index file is served, `src/static.zig` iterates the
+already-open confined directory handle using the explicitly configured
+`listing_io`. Each candidate is independently opened beneath that handle with
+`openat2` and verified as a regular file before it is emitted. Dotfile policy,
+file-size eligibility, symlink refusal, and special-file refusal match static
+file serving. Entries are byte-sorted, names use the template HTML text
+escaping helper, and each URL byte outside the unreserved set is percent-
+encoded.
 
-- Add `Config.listing: bool = false`. When it is on and no index file exists,
-  enumerate the directory handle.
-- Skip dotfiles (whether `hidden` covers this is decided by the existing
-  dotfile rule), symlinks, and special files. List only what the static
-  middleware would actually serve.
-- Bound the output. Cap the number of entries, and fail closed with a 500 or
-  fall through to `next` if the rendered page would exceed `max_body_bytes`.
-  Sort names for deterministic output.
-- Escape every name with the escaping already used by `src/template.zig`. Emit
-  links with each segment percent-encoded.
-
-**Security review required.** A listing can reveal files that operators never
-meant to be discoverable. The feature stays off by default, and the docs must
-say so plainly.
+Listings cap visible entries at 256 and directory scans at 4096 entries; either
+overflow and rendered body overflow fail with `error.BodyTooLarge`, which the
+transport renders as a generic 500. Listings disclose names and remain
+explicitly opt-in. This is a source-level security review of confinement,
+symlink swapping, eligibility checks, encoding, deterministic order, and
+resource bounds; it is not an external penetration test.
 
 ## 4. Medium tier
 
