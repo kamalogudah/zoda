@@ -69,11 +69,12 @@ and HTTP/2.
 
 ### 3.1 HEAD-to-GET fallback
 
-**Current state.** `router.Method` includes `.head`, but `isGet()` matches only
-`.get`, so an unmatched HEAD request becomes 404 (`src/router.zig` module doc).
-The transport already does the protocol half of the work: for HEAD it keeps the
-representation's Content-Length and sends no body (`src/transport.zig` test
-"HEAD retains representation length and emits no body").
+**Implemented (#108).** `isGet()` continues to match only `.get`;
+`Request.isGetOrHead()` explicitly opts an individual route into HEAD matching,
+without rewriting `Request.method`. The transport keeps the representation's
+Content-Length and sends no body (`src/transport.zig` test "HEAD retains
+representation length and emits no body"). `http_cache.evaluate` already
+accepts HEAD, including conditional requests that become 304.
 
 **Required.**
 

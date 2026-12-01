@@ -22,14 +22,14 @@
 //! - Matching never returns from the caller: a matcher that succeeds only
 //!   consumes segments, and the handler decides whether (and how) to return.
 //! - Unsupported methods are unhandled and initially become 404; automatic
-//!   405/Allow and HEAD-to-GET fallback are outside this slice.
+//!   405/Allow is unsupported. HEAD-to-GET matching is opt-in per route via
+//!   `isGetOrHead`; `method` remains `.head` during dispatch.
 //! - Match cost depends on attempted siblings and string comparisons; there is
 //!   no unconditional O(depth) guarantee.
 const std = @import("std");
 
-/// HTTP request methods. Phase 0 supports method-only matching (`isGet`).
-/// Automatic 405/Allow and HEAD-to-GET fallback are outside the first slice
-/// (ADR §3.1); parsing method strings into this enum lands with the transport.
+/// HTTP request methods. `isGetOrHead` is an explicit opt-in route matcher;
+/// automatic 405/Allow is unsupported.
 pub const Method = enum {
     get,
     post,
@@ -133,6 +133,13 @@ pub const Request = struct {
     /// Method-only check. Never consumes a segment and never claims a path.
     pub fn isGet(self: *const Request) bool {
         return self.method == .get;
+    }
+
+    /// Explicit GET-or-HEAD check for routes that intentionally serve HEAD
+    /// using their GET representation. The request method remains `.head`, so
+    /// handlers can avoid side effects. `isGet` continues to match GET only.
+    pub fn isGetOrHead(self: *const Request) bool {
+        return self.method == .get or self.method == .head;
     }
 
     /// Consumes one matching segment. A failed match leaves the cursor
@@ -281,6 +288,21 @@ test "method-only isGet does not consume a path" {
     var other = req(.post, &.{"users"});
     try std.testing.expect(!other.isGet());
     try std.testing.expectEqual(@as(usize, 0), other.cursor);
+}
+
+test "isGetOrHead explicitly opts HEAD into GET route matching" {
+    var get = req(.get, &.{"users"});
+    try std.testing.expect(get.isGet());
+    try std.testing.expect(get.isGetOrHead());
+
+    var head = req(.head, &.{"users"});
+    try std.testing.expect(!head.isGet());
+    try std.testing.expect(head.isGetOrHead());
+    try std.testing.expectEqual(Method.head, head.method);
+    try std.testing.expectEqual(@as(usize, 0), head.cursor);
+
+    var post = req(.post, &.{"users"});
+    try std.testing.expect(!post.isGetOrHead());
 }
 
 test "isRoot checks that no segments remain" {

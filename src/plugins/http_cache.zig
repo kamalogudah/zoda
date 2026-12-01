@@ -10,8 +10,9 @@
 //! validator, and `Vary` (and save the session), then call `evaluate` last.
 //! A matching `If-None-Match` turns the response into `304 Not Modified`
 //! with every header kept, the body and content type dropped, and no
-//! Content-Length on the wire. HEAD is treated like GET; routes still answer
-//! HEAD explicitly because there is no HEAD-to-GET fallback.
+//! Content-Length on the wire. HEAD is treated like GET by these cache helpers;
+//! routes can opt into matching it with `Request.isGetOrHead()` and still see
+//! `req.method == .head`.
 //!
 //! Only `If-None-Match` is evaluated. `If-Modified-Since`, `If-Match`,
 //! `If-Unmodified-Since`, and ranges are unsupported. Preconditions on unsafe

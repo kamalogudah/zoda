@@ -264,7 +264,8 @@ comparisons they make; there is no unconditional O(depth) bound.
 | `req.isLiteral("echo")` | Matches when `"echo"` is the final remaining segment. |
 | `req.isInt(u64)` | Parses and consumes an integer only when it is the final remaining segment (`?u64`). |
 | `req.isRoot()` | True when no segments remain. |
-| `req.isGet()` / `req.method == .post` | Method checks. |
+| `req.isGet()` / `req.method == .post` | Method checks. `isGet()` matches only GET. |
+| `req.isGetOrHead()` | Explicitly let this route match GET and HEAD; `req.method` remains `.head` for HEAD. |
 | `req.mark()` / `req.restore(saved)` | Saves and rewinds the cursor to try another alternative. |
 
 For a dynamic segment, bind the returned slice locally, as the `/users/:id`
@@ -288,8 +289,10 @@ Rules to follow:
 - Try alternatives before you write a response or cause side effects.
   `restore` rewinds only the routing cursor.
 - If the route leaves the response unhandled, dispatch returns
-  `404 Not Found`. Automatic 405/`Allow` and HEAD-to-GET fallback are not
-  implemented yet.
+  `404 Not Found`. Automatic 405/`Allow` is unsupported. HEAD does not match
+  GET routes unless they use `req.isGetOrHead()` explicitly; handlers can
+  inspect `req.method == .head` to avoid side effects. The transport sends no
+  body for HEAD while retaining the GET representation's headers and length.
 - `/users` and `/users/` are different routes. Path segments are
   percent-decoded once. Dot segments, `\`, decoded `/`, and NUL are rejected
   with 400.

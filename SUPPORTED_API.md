@@ -34,6 +34,8 @@ runs inside `zig build test`.
 
 - `zoda.router.Request`: consuming literal, borrowed segment, and integer
   matchers; `mark`/`restore` cursor checkpoints; explicit method checks.
+  `isGet()` matches GET only; `isGetOrHead()` is an explicit per-route HEAD
+  fallback and leaves `method == .head` visible to the handler.
 - `zoda.request.parseOriginForm`: strict origin-form parsing into a caller-owned
   `RequestArena`. Path segments are decoded once; repeated and trailing slashes
   remain distinct. Query pairs retain order and duplicates, with `+` decoded
@@ -370,8 +372,9 @@ dotfiles, and no URL prefix (`max_file_bytes` itself is unbounded). Session
 keys, clock, and lifetime have no usable defaults; supply all
 three explicitly.
 
-HTTP/2, native TLS, automatic 405/`Allow`, HEAD-to-GET
-fallback, named captures, and a route DSL are unsupported. Static index-file lookup is opt-in with
+HTTP/2, native TLS, automatic 405/`Allow`, named captures, and a route DSL are
+unsupported. HEAD-to-GET matching is opt-in per route through
+`Request.isGetOrHead()`; without it, an unmatched HEAD is a 404. Static index-file lookup is opt-in with
 `static.Config.index_file` (default `null`); directory URLs without an index
 fall through, and a slashless directory URL redirects to its trailing-slash
 form when index lookup or listing is configured. Directory listings are

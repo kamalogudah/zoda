@@ -488,8 +488,10 @@ full response. When the condition matches, the response becomes `304 Not
 Modified`. It keeps every header (`ETag`, `Cache-Control`, `Vary`,
 `Set-Cookie`) and drops its body and content type. The transport sends a 304
 with no `Content-Length`, `Content-Type`, or body, and keeps the connection
-open. HEAD has no GET fallback, so answer it explicitly. A 200 HEAD response
-still reports the representation's `Content-Length`. Other methods are left
+open. To share a route, check `req.isGetOrHead()`; the handler still sees
+`req.method == .head` and can skip side effects. Without that explicit matcher,
+HEAD remains unmatched by GET routes. A 200 HEAD response still reports the
+representation's `Content-Length`. Other methods are left
 unchanged; check their preconditions before acting. `If-Modified-Since`,
 `If-Match`, and ranges are not supported.
 

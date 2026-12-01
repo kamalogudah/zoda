@@ -11,10 +11,10 @@ Numbers here are local loopback measurements, not throughput guarantees.
 
 | | |
 |---|---|
-| Last measured | 2026-11-04, `a59d0ff` + Zig 0.17.1 upgrade, A/B against Zig 0.16.0, cores pinned (environments C and D) |
-| Todo app, `GET /api/todos`, 128 connections | ~72–95k req/s on 0.17.1 (median 83k; 0.16.0 median 90k) |
-| Todo app, `GET /`, 128 connections | ~33–49k req/s on 0.17.1 (median 42k; 0.16.0 median 43k) |
-| Todo app, `GET /api/todos`, 400 connections | ~21–40k req/s on 0.17.1 (median 26k; 0.16.0 median 27k), 190k–370k socket read errors on both |
+| Last measured | 2026-12-02, Zig 0.17.1 ReleaseFast, local benchmark (environment E; not pinned); clean executable compile took 31 s |
+| Todo app, `GET /api/todos`, 128 connections | 80,586 req/s; 1.61 ms mean; 182 read errors |
+| Todo app, `GET /`, 128 connections | 58,398 req/s; 2.08 ms mean; 56 read errors |
+| Todo app, `GET /api/todos`, 400 connections | 54,679 req/s; 1.54 ms mean; 161,101 read errors |
 | Demo server, `GET /`, 128 connections | ~92–120k req/s on 0.17.1 (median 117k; 0.16.0 median 104k) |
 | Zig 0.17.1 vs 0.16.0 | No measurable runtime change. Paired per-round differences ranged from −25% to +27% and flipped sign with run order; throughput fell ~30% from round 1 to round 4 on both versions (thermal). Differences under ~10% cannot be resolved on this laptop. Cold ReleaseFast compile of the todo app is slower on 0.17.1 (3 of 4 runs; median ~35 s vs ~28 s) and binaries are ~7% larger |
 
@@ -151,9 +151,9 @@ measurement.
 
 | Date | Commit | Change | Target | Command | Req/s | Avg latency | Socket errors | Environment |
 |---|---|---|---|---|---|---|---|---|
-| 2026-12-02 | working tree | Confined runtime template loader; not measured: the server did not become reachable during the readiness wait, and the standalone ReleaseFast build timed out under host load | todo `/api/todos` | `wrk -t8 -c128 -d10s` | not measured | not measured | not measured | local, host load |
-| 2026-12-02 | working tree | Confined runtime template loader; not measured: the server did not become reachable during the readiness wait, and the standalone ReleaseFast build timed out under host load | todo `/` | `wrk -t8 -c128 -d10s` | not measured | not measured | not measured | local, host load |
-| 2026-12-02 | working tree | Confined runtime template loader; not measured: the server did not become reachable during the readiness wait, and the standalone ReleaseFast build timed out under host load | todo `/api/todos` | `wrk -t8 -c400 -d10s` | not measured | not measured | not measured | local, host load |
+| 2026-12-02 | working tree | Explicit `Request.isGetOrHead()` helper (opt-in; default GET route unchanged) | todo `/api/todos` | `wrk -t8 -c128 -d10s` | 80,586 | 1.61 ms | read 182 | E |
+| 2026-12-02 | working tree | Explicit `Request.isGetOrHead()` helper (opt-in; default GET route unchanged) | todo `/` | `wrk -t8 -c128 -d10s` | 58,398 | 2.08 ms | read 56 | E |
+| 2026-12-02 | working tree | Explicit `Request.isGetOrHead()` helper (opt-in; default GET route unchanged) | todo `/api/todos` | `wrk -t8 -c400 -d10s` | 54,679 | 1.54 ms | read 161,101 | E |
 | 2026-11-04 | `a59d0ff` | Zig 0.17.1 upgrade A/B, round 4/4, ran second: baseline on Zig 0.16.0. Paired rounds within noise; see Current state | demo `zoda serve` `/` | `wrk -t12 -c128 -d30s` | 97,929 | 1.73 ms | none | C |
 | 2026-11-04 | `a59d0ff` + working tree | Zig 0.17.1 upgrade A/B, round 4/4, ran first: `update-zig` branch on Zig 0.17.1. Paired rounds within noise; see Current state | demo `zoda serve` `/` | `wrk -t12 -c128 -d30s` | 115,091 | 1.35 ms | none | D |
 | 2026-11-04 | `a59d0ff` | Zig 0.17.1 upgrade A/B, round 4/4, ran second: baseline on Zig 0.16.0. Paired rounds within noise; see Current state | todo `/api/todos` | `wrk -t8 -c400 -d10s` | 21,423 | 3.36 ms | read 283,415 | C |
@@ -227,3 +227,7 @@ measurement.
 - **D:** as C, with Zig 0.17.1. Each round ran C and D back to back, with the
   order alternating between rounds (rounds 1 and 3: C first; rounds 2 and 4:
   D first).
+- **E:** Intel Core i5-8365U (4 cores, 8 threads), Ubuntu 24.04.4, Linux
+  7.0.0-38-generic, Zig 0.17.1, ReleaseFast, loopback, wrk 4.2.0; wrk and
+  server shared cores, no affinity pinning. System load average was 21.17 at
+  capture, so compare only cautiously with other environments and runs.
