@@ -38,9 +38,10 @@ static int flush_nghttp2(zoda_http2_session *session, SSL *ssl) {
 int zoda_http2_serve_tls(int socket_fd, const char *certificate_file,
                         const char *private_key_file, void *context,
                         zoda_http2_dispatch_fn dispatch,
-                        size_t max_concurrent_streams, size_t max_headers,
-                        size_t max_header_bytes, size_t max_body_bytes,
-                        uint64_t reset_burst, uint64_t reset_rate) {
+                         size_t max_concurrent_streams, size_t max_headers,
+                         size_t max_header_bytes, size_t max_body_bytes,
+                         size_t max_connection_body_bytes,
+                         uint64_t reset_burst, uint64_t reset_rate) {
   int result = -1;
   SSL_CTX *tls_context = NULL;
   SSL *tls = NULL;
@@ -65,7 +66,8 @@ int zoda_http2_serve_tls(int socket_fd, const char *certificate_file,
 
   session = zoda_http2_session_new(context, dispatch, max_concurrent_streams,
                                    max_headers, max_header_bytes,
-                                   max_body_bytes, reset_burst, reset_rate);
+                                   max_body_bytes, max_connection_body_bytes,
+                                   reset_burst, reset_rate);
   if (!session || flush_nghttp2(session, tls) != 0) goto done;
 
   uint8_t buffer[16 * 1024];

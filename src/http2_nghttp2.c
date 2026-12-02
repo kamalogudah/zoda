@@ -39,6 +39,8 @@ struct zoda_http2_session {
   size_t max_headers;
   size_t max_header_bytes;
   size_t max_body_bytes;
+  size_t max_connection_body_bytes;
+  size_t buffered_body_bytes;
   zoda_http2_stream *streams;
 };
 
@@ -53,6 +55,37 @@ static int header_name_is(const zoda_http2_field *field, const char *name) {
   return 1;
 }
 
+static int header_is_connection_named(const zoda_http2_field *headers,
+                                      size_t count,
+                                      const zoda_http2_field *candidate) {
+  for (size_t i = 0; i < count; ++i) {
+    if (!header_name_is(&headers[i], "connection")) continue;
+    size_t pos = 0;
+    while (pos < headers[i].value_len) {
+      while (pos < headers[i].value_len &&
+             (headers[i].value[pos] == ' ' || headers[i].value[pos] == '\t' ||
+              headers[i].value[pos] == ','))
+        ++pos;
+      size_t start = pos;
+      while (pos < headers[i].value_len && headers[i].value[pos] != ',') ++pos;
+      size_t end = pos;
+      while (end > start &&
+             (headers[i].value[end - 1] == ' ' || headers[i].value[end - 1] == '\t'))
+        --end;
+      if (end - start == candidate->name_len) {
+        size_t j = 0;
+        for (; j < candidate->name_len; ++j) {
+          uint8_t c = headers[i].value[start + j];
+          if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + ('a' - 'A'));
+          if (c != candidate->name[j]) break;
+        }
+        if (j == candidate->name_len) return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 static void free_field(zoda_http2_field *field) {
   free((void *)field->name);
   free((void *)field->value);
@@ -62,6 +95,8 @@ static void free_field(zoda_http2_field *field) {
 
 static void free_stream(zoda_http2_stream *stream) {
   if (!stream) return;
+  if (stream->owner && stream->body_len <= stream->owner->buffered_body_bytes)
+    stream->owner->buffered_body_bytes -= stream->body_len;
   for (size_t i = 0; i < stream->header_count; ++i) free_field(&stream->headers[i]);
   free(stream->headers);
   free(stream->method);
@@ -173,8 +208,10 @@ static int on_data_chunk(nghttp2_session *inner, uint8_t flags, int32_t stream_i
   (void)user_data;
   zoda_http2_stream *stream = nghttp2_session_get_stream_user_data(inner, stream_id);
   if (!stream || stream->body_too_large) return 0;
-  if (len > stream->owner->max_body_bytes - stream->body_len) {
+  if (len > stream->owner->max_body_bytes - stream->body_len ||
+      len > stream->owner->max_connection_body_bytes - stream->owner->buffered_body_bytes) {
     stream->body_too_large = 1;
+    stream->owner->buffered_body_bytes -= stream->body_len;
     free(stream->body);
     stream->body = NULL;
     stream->body_len = 0;
@@ -185,6 +222,7 @@ static int on_data_chunk(nghttp2_session *inner, uint8_t flags, int32_t stream_i
   stream->body = body;
   memcpy(stream->body + stream->body_len, data, len);
   stream->body_len += len;
+  stream->owner->buffered_body_bytes += len;
   return 0;
 }
 
@@ -258,8 +296,9 @@ static int on_frame_recv(nghttp2_session *inner, const nghttp2_frame *frame,
         nghttp2_check_header_name(h->name, h->name_len) == 0 ||
         header_name_is(h, "connection") || header_name_is(h, "keep-alive") ||
         header_name_is(h, "proxy-connection") || header_name_is(h, "transfer-encoding") ||
-        header_name_is(h, "upgrade") || header_name_is(h, "content-length") ||
+        header_name_is(h, "upgrade") ||
         header_name_is(h, "te") ||
+        header_is_connection_named(response.headers, response.header_count, h) ||
         nghttp2_check_header_value(h->value, h->value_len) == 0) continue;
     fields[out++] = (nghttp2_nv){(uint8_t *)h->name, (uint8_t *)h->value,
                                  h->name_len, h->value_len, NGHTTP2_NV_FLAG_NONE};
@@ -296,9 +335,11 @@ static int on_stream_close(nghttp2_session *inner, int32_t stream_id,
 zoda_http2_session *zoda_http2_session_new(
     void *context, zoda_http2_dispatch_fn dispatch, size_t max_concurrent_streams,
     size_t max_headers, size_t max_header_bytes, size_t max_body_bytes,
+    size_t max_connection_body_bytes,
     uint64_t reset_burst, uint64_t reset_rate) {
   if (!dispatch || !max_concurrent_streams || max_concurrent_streams > UINT32_MAX ||
-      !max_headers || !max_header_bytes || max_header_bytes > UINT32_MAX || !max_body_bytes)
+       !max_headers || !max_header_bytes || max_header_bytes > UINT32_MAX ||
+       !max_body_bytes || max_connection_body_bytes < max_body_bytes)
     return NULL;
   zoda_http2_session *session = calloc(1, sizeof(*session));
   nghttp2_session_callbacks *callbacks = NULL;
@@ -309,6 +350,7 @@ zoda_http2_session *zoda_http2_session_new(
   session->max_headers = max_headers;
   session->max_header_bytes = max_header_bytes;
   session->max_body_bytes = max_body_bytes;
+  session->max_connection_body_bytes = max_connection_body_bytes;
   if (nghttp2_session_callbacks_new(&callbacks) != 0 || nghttp2_option_new(&option) != 0)
     goto fail;
   nghttp2_session_callbacks_set_on_begin_headers_callback(callbacks, on_begin_headers);

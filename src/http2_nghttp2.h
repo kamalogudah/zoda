@@ -30,6 +30,7 @@ typedef struct zoda_http2_session zoda_http2_session;
 zoda_http2_session *zoda_http2_session_new(
     void *context, zoda_http2_dispatch_fn dispatch, size_t max_concurrent_streams,
     size_t max_headers, size_t max_header_bytes, size_t max_body_bytes,
+    size_t max_connection_body_bytes,
     uint64_t reset_burst, uint64_t reset_rate);
 void zoda_http2_session_del(zoda_http2_session *session);
 int zoda_http2_session_feed(zoda_http2_session *session, const uint8_t *data,
@@ -40,7 +41,8 @@ int zoda_http2_serve_tls(int socket_fd, const char *certificate_file,
                         const char *private_key_file, void *context,
                         zoda_http2_dispatch_fn dispatch,
                         size_t max_concurrent_streams, size_t max_headers,
-                        size_t max_header_bytes, size_t max_body_bytes,
-                        uint64_t reset_burst, uint64_t reset_rate);
+                         size_t max_header_bytes, size_t max_body_bytes,
+                         size_t max_connection_body_bytes,
+                         uint64_t reset_burst, uint64_t reset_rate);
 
 #endif

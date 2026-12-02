@@ -15,7 +15,8 @@ fn route(_: *Demo.Context, req: *zoda.router.Request, res: *zoda.response.Respon
         try res.text(200, "zoda nghttp2 adapter");
         try res.setHeader("Set-Cookie", "first=1");
         try res.setHeader("Set-Cookie", "second=2");
-        try res.setHeader("Connection", "close");
+        try res.setHeader("Connection", "close, X-Internal");
+        try res.setHeader("X-Internal", "must-not-leak");
         return;
     }
     if (req.isLiteral("echo") and req.method == .post) return res.text(200, req.body);

@@ -43,6 +43,7 @@ extern "c" fn zoda_http2_session_new(
     max_headers: usize,
     max_header_bytes: usize,
     max_body_bytes: usize,
+    max_connection_body_bytes: usize,
     reset_burst: u64,
     reset_rate: u64,
 ) ?*CSession;
@@ -67,6 +68,7 @@ extern "c" fn zoda_http2_serve_tls(
     max_headers: usize,
     max_header_bytes: usize,
     max_body_bytes: usize,
+    max_connection_body_bytes: usize,
     reset_burst: u64,
     reset_rate: u64,
 ) c_int;
@@ -74,6 +76,8 @@ extern "c" fn zoda_http2_serve_tls(
 pub const Limits = struct {
     request: zoda.request.Limits = .default,
     max_concurrent_streams: usize = 64,
+    /// Aggregate buffered request bodies retained by one connection.
+    max_connection_body_bytes: usize = 4 * 1024 * 1024,
     rapid_reset_burst: u64 = 1000,
     rapid_reset_rate: u64 = 33,
 
@@ -147,6 +151,7 @@ pub fn Adapter(comptime App: type) type {
                 limits.request.max_headers,
                 limits.request.header_bytes,
                 limits.request.max_body_bytes,
+                limits.max_connection_body_bytes,
                 limits.rapid_reset_burst,
                 limits.rapid_reset_rate,
             ) orelse return error.Http2SessionInitFailed;
@@ -209,6 +214,7 @@ pub fn Adapter(comptime App: type) type {
                 self.context.limits.request.max_headers,
                 self.context.limits.request.header_bytes,
                 self.context.limits.request.max_body_bytes,
+                self.context.limits.max_connection_body_bytes,
                 self.context.limits.rapid_reset_burst,
                 self.context.limits.rapid_reset_rate,
             );
@@ -353,7 +359,9 @@ test "nghttp2 adapter dispatches bounded origin-form requests and filters respon
             try response.text(200, req.body);
             try response.setHeader("Set-Cookie", "one=1");
             try response.setHeader("Set-Cookie", "two=2");
-            try response.setHeader("Connection", "close");
+            try response.setHeader("Connection", "close, X-Internal");
+            try response.setHeader("X-Internal", "must-not-leak");
+            try response.setHeader("Content-Length", "7");
             return response;
         }
     };
@@ -383,10 +391,11 @@ test "nghttp2 adapter dispatches bounded origin-form requests and filters respon
     ));
     try std.testing.expectEqual(@as(u16, 200), response.status);
     try std.testing.expectEqualStrings("payload", response.body.?[0..response.body_len]);
-    try std.testing.expectEqual(@as(usize, 4), response.header_count);
+    try std.testing.expectEqual(@as(usize, 6), response.header_count);
     try std.testing.expectEqual(@as(usize, 2), repeated_headers);
     try std.testing.expectEqualStrings("set-cookie", response.headers.?[0].name[0..response.headers.?[0].name_len]);
     try std.testing.expectEqualStrings("set-cookie", response.headers.?[1].name[0..response.headers.?[1].name_len]);
+    try std.testing.expectEqualStrings("content-length", response.headers.?[4].name[0..response.headers.?[4].name_len]);
     try std.testing.expectEqual(@as(usize, 1), calls);
 
     try std.testing.expectEqual(@as(c_int, 0), Bridge.dispatch(

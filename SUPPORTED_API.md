@@ -372,7 +372,15 @@ dotfiles, and no URL prefix (`max_file_bytes` itself is unbounded). Session
 keys, clock, and lifetime have no usable defaults; supply all
 three explicitly.
 
-HTTP/2, automatic 405/`Allow`, named captures, and a route DSL are unsupported.
+HTTP/2 is available as an experimental, opt-in nghttp2 module; it is not part
+of the default build or stable API. Build with `-Dhttp2=true` and use the
+separate `zoda-http2` module. The current probe is a one-connection server for
+local h2c tests or TLS with ALPN `h2`; it is not a bounded multi-connection
+runtime. Responses are buffered only (`BodyStream` maps to 501). The adapter
+bounds concurrent streams, per-stream headers and bodies, aggregate buffered
+request bodies, and rapid resets. Dispatch callbacks execute synchronously per
+connection. See [HTTP/2 support notes](http2_support.md). Automatic
+405/`Allow`, named captures, and a route DSL are unsupported.
 Native TLS is supported on `x86_64-linux-gnu` through OpenSSL 3.5.10. Set
 `server.Config.tls` to certificate-chain and private-key PEM file paths;
 `serve` loads and validates both before it accepts connections, negotiates only
@@ -392,7 +400,9 @@ try zoda.server.serve(App, allocator, io, &listener, &app, .{
 ```
 
 For other targets or externally managed TLS, terminate HTTPS at a reverse
-proxy and forward HTTP/1.1. HEAD-to-GET matching is opt-in per route through
+proxy and forward HTTP/1.1. The experimental HTTP/2 TLS probe negotiates only
+`h2` and requires its own listener or explicit ALPN routing at a proxy; h2c is
+for local testing and is not a browser substitute. HEAD-to-GET matching is opt-in per route through
 `Request.isGetOrHead()`; without it, an unmatched HEAD is a 404. Static index-file lookup is opt-in with
 `static.Config.index_file` (default `null`); directory URLs without an index
 fall through, and a slashless directory URL redirects to its trailing-slash
@@ -403,11 +413,9 @@ pass static eligibility checks (including the configured dotfile rule), and cap 
 response body limit. A directory exceeding either limit, or a scan exceeding
 4096 entries, fails closed with `error.BodyTooLarge` (generic 500). Entries are
 deterministically sorted; displayed names are HTML-escaped and link segments
-are percent-encoded. HTTP/2 and TLS can terminate
-at a reverse proxy that forwards HTTP/1.1. Response bodies can be streamed with
+are percent-encoded. Response bodies can be streamed with
 `Response.streamBody` ([ADR-0003](adr_0003_response_streaming.md)); `static.zig`
-does not use it and there is no `Range` support. HTTP/2 requires a new transport decision and integration
-tests. These gates and other conditional follow-ups are in
+does not use it and there is no `Range` support. These gates and other conditional follow-ups are in
 [the roadmap](zoda_plan.md#6-verification-and-remaining-decisions).
 
 ## Reproducible measurements and decisions

@@ -11,8 +11,10 @@ explicitly. It targets JSON APIs and server-rendered sites.
 
 > **Status:** early development. The router, app dispatch, buffered
 > responses, JSON plugin, embedded HTML templates, and a hardened HTTP/1.1 socket server are
-> implemented and tested. The socket server supports native HTTP/1.1 TLS on
-> `x86_64-linux-gnu`; HTTP/2 remains unsupported. The roadmap is in
+> implemented and tested. An opt-in experimental HTTP/2 adapter using nghttp2
+> is tested separately; its current probe supports cleartext h2c and a dedicated
+> TLS/ALPN `h2` listener on `x86_64-linux-gnu`. HTTP/2 is not part of the default
+> build or the stable support contract. The roadmap is in
 > [`zoda_plan.md`](zoda_plan.md).
 
 ## Requirements
@@ -49,6 +51,8 @@ zig build openssl                                # build pinned OpenSSL provider
 zig build test                                   # unit and acceptance tests
 zig build test-examples                          # compiling ADR §5 API example
 zig build test-hardening -Doptimize=ReleaseSafe  # adversarial HTTP/1.1 tests over real sockets
+zig build test-http2 -Dhttp2=true               # experimental nghttp2 adapter tests
+zig build build-http2-probe -Dhttp2=true        # experimental one-connection server
 zig build test-load -Doptimize=ReleaseSafe       # 60-second load and overload measurement
 zig fmt --check build.zig src examples           # formatting gate used by CI
 ./zig-out/bin/zoda                               # run the demo

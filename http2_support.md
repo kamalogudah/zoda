@@ -1,8 +1,9 @@
 # HTTP/2 support plan
 
-**Status:** Proposal  
+**Status:** Experimental implementation in progress
 **Scope:** Add HTTP/2 as an additional Zoda server transport while retaining the existing HTTP/1.x transport.  
-**Candidate protocol implementation:** [`hendriknielaender/http2.zig`](https://github.com/hendriknielaender/http2.zig)
+**Protocol implementation:** [nghttp2](https://nghttp2.org/) through a narrow C adapter
+**Dependency:** nghttp2 commit `534b74b72524e962c18c7146470914632ca7eb2d`, archive hash `N-V-__8AALVKVgA4Oqi8X-xkP7HDKLUlpKn8i_yzavFifn0W` (lazy, opt-in)
 
 ## Goal
 
@@ -30,8 +31,8 @@ its own protocol transport and runtime integration; sending HTTP/2 bytes to
 
 ## Proposed architecture
 
-Add an optional HTTP/2 adapter module (provisionally `src/http2_transport.zig`)
-that binds the upstream `http2.zig` request dispatcher to Zoda's app API. Keep
+Add an optional HTTP/2 adapter module (`src/http2_transport.zig`) that binds
+nghttp2's request dispatcher to Zoda's app API. Keep
 the HTTP/1 transport and its public APIs intact.
 
 For each HTTP/2 stream, the adapter should:
@@ -62,9 +63,12 @@ runtime design stage.
 
 ## TLS and protocol negotiation
 
-**Current status:** issue #110 adds native OpenSSL TLS to the existing HTTP/1
-server on `x86_64-linux-gnu`. The endpoint negotiates `http/1.1` only; this
-HTTP/2 proposal still needs an explicit h2-capable TLS routing integration.
+**Current mode:** an experimental dedicated native TLS listener negotiates
+`h2` using the pinned OpenSSL provider. It intentionally does not negotiate
+`http/1.1`; applications needing both protocols route by ALPN at a proxy or use
+separate listeners. The one-connection probe also supports cleartext
+prior-knowledge h2c for local tests. h2c is not a browser-facing substitute for
+HTTPS/ALPN. This opt-in implementation is limited to `x86_64-linux-gnu`.
 
 The upstream HTTP/2 core is transport-neutral and its documented TLS support is
 provided by an external adapter. HTTP/2 over TLS requires a TLS endpoint that
@@ -72,8 +76,7 @@ negotiates ALPN `h2`. HTTP/1.1 and HTTP/2 on the same public TLS port therefore
 need a TLS/ALPN layer that can route a negotiated connection to the correct
 protocol implementation.
 
-Initial implementation should choose and document one supported deployment
-mode:
+Deployment mode selected for the experimental implementation:
 
 - **Separate listeners:** HTTP/1 and HTTP/2 use different addresses/ports;
   HTTP/2 may initially be cleartext for local/testing use, with TLS terminated
@@ -85,29 +88,37 @@ mode:
   OpenSSL provider, with certificate configuration, deadlines, cleanup, and
   `http/1.1` ALPN. It does not select or route `h2`.
 
-The first implementation should not claim native HTTPS support unless the
-native TLS path is actually implemented and tested.
+The probe is not a production listener: it handles one connection and does not
+configure socket deadlines or a multi-connection admission loop. Native TLS
+support remains experimental until the ALPN path is tested with a real client.
 
 ## Dependency compatibility gate
 
-The inspected upstream `http2.zig` README currently labels the project work in
-progress and advertises Zig 0.17.0. Zoda pins Zig 0.17.1. The upstream `main`
-HEAD inspected for this proposal is `35a55d0b689d5a479e6d8c274ad25b9630232758`;
-this is an inspection reference, not an approved dependency pin.
+Zoda selected nghttp2 instead of the work-in-progress `http2.zig` candidate.
+The dependency is pinned to the immutable upstream commit and Zig package
+content hash above, and is fetched lazily only for `-Dhttp2=true`. nghttp2 is a
+mature C implementation under the MIT license; the adapter compiles its
+protocol sources with the existing C toolchain. The adapter owns one nghttp2
+session per connection. Streams are multiplexed and independently bounded, but
+dispatch callbacks execute synchronously in the connection's nghttp2 event
+loop; separate connections may be served concurrently by the caller runtime.
+Rapid-reset rate limits, a concurrent-stream cap, per-stream header/body
+limits, and an aggregate buffered-body cap are configured.
 
 Before adding the dependency:
 
 1. Select an immutable upstream commit or release and record its package hash.
-2. Verify that exact source builds with Zoda's pinned Zig compiler, including
-   required platform backends.
-3. Review the upstream license, build dependencies, static allocator lifecycle,
-   startup/shutdown contract, and the HTTP/2 server's documented platform
-   support.
-4. Keep the dependency optional/lazy if the build system permits it, so users
-   of HTTP/1-only Zoda builds are not forced to adopt it.
+2. Verify that exact source builds with Zoda's pinned Zig compiler and the
+   primary supported platform.
+3. Review the upstream license, build requirements, lifecycle contract, and
+   supported platforms before expanding beyond the current opt-in probe.
+4. Keep the dependency optional/lazy so HTTP/1-only builds do not fetch it.
 
-If compatibility or maintenance is not acceptable, stop before adding a
-dependency and reconsider the protocol implementation separately.
+The commit-pinned nghttp2 sources compile with Zig 0.17.1 on
+`x86_64-linux-gnu`; the adapter unit test and HTTP/2 probe compile locally. The
+real-client harness uses curl and h2load in CI. Maintenance and security
+updates remain an explicit dependency-review responsibility; the pin is not a
+claim that vulnerabilities cannot exist in the protocol library.
 
 ## Initial scope
 

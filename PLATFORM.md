@@ -54,6 +54,26 @@ release in [ADR-0004](adr_0004_tls_provider.md), and require the full TLS-enable
 CI run before merging the update. OpenSSL 3.5 is an LTS branch currently
 supported upstream through 2030-04-08.
 
+### Experimental HTTP/2 build
+
+HTTP/2 is an opt-in experimental build on `x86_64-linux-gnu`:
+`zig build test-http2 -Dhttp2=true`. It uses nghttp2 commit
+`534b74b72524e962c18c7146470914632ca7eb2d` with Zig package hash
+`N-V-__8AALVKVgA4Oqi8X-xkP7HDKLUlpKn8i_yzavFifn0W`. The dependency is lazy;
+the normal HTTP/1 build does not fetch or link it. The opt-in build compiles the
+pinned nghttp2 protocol sources and OpenSSL sources and requires the same C
+build prerequisites. The adapter and probe are not currently covered on other
+targets.
+
+The probe has cleartext prior-knowledge h2c for local testing and a dedicated
+TLS listener negotiating ALPN `h2`. It serves one connection only; it does not
+provide a production accept loop, socket deadlines, or `http/1.1` ALPN fallback.
+Use an explicit TLS/ALPN front end or separate listeners for public deployment.
+Buffered responses only are supported; streamed Zoda responses receive 501.
+nghttp2 multiplexes streams, but callbacks dispatch synchronously within each
+connection. The app and response allocator must still be safe across concurrent
+connections served by the hosting runtime.
+
 **Static-file confinement** (`zoda.static`, ADR-0001 §4.2.11) requires Linux
 5.6 or later for `openat2(2)` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
 RESOLVE_NO_MAGICLINKS`. CI's `ubuntu-latest` kernels qualify. On every other
