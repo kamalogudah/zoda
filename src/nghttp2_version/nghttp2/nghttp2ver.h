@@ -1,0 +1,7 @@
+#ifndef NGHTTP2VER_H
+#define NGHTTP2VER_H
+
+#define NGHTTP2_VERSION "1.68.0"
+#define NGHTTP2_VERSION_NUM 0x014400
+
+#endif

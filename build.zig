@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
     // between Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. Here we do not
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
+    const enable_http2 = b.option(bool, "http2", "Build the experimental nghttp2 adapter and tests") orelse false;
     // It's also possible to define more custom flags to toggle optional features
     // of this build script using `b.option()`. All defined flags (including
     // target and optimize options) will be listed when running `zig build --help`
@@ -40,6 +41,72 @@ pub fn build(b: *std.Build) void {
         // which requires us to specify a target.
         .target = target,
     });
+
+    if (enable_http2) {
+        const nghttp2_dep = b.lazyDependency("nghttp2", .{}) orelse return;
+
+        const http2_mod = b.addModule("zoda-http2", .{
+            .root_source_file = b.path("src/http2_transport.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zoda", .module = mod }},
+        });
+        http2_mod.link_libc = true;
+        http2_mod.addIncludePath(b.path("src/nghttp2_version"));
+        http2_mod.addIncludePath(nghttp2_dep.path("nghttp2-534b74b72524e962c18c7146470914632ca7eb2d/lib/includes"));
+        http2_mod.addCSourceFile(.{ .file = b.path("src/http2_nghttp2.c"), .flags = &.{} });
+        http2_mod.addCSourceFile(.{ .file = b.path("src/http2_tls_openssl.c"), .flags = &.{} });
+        http2_mod.linkSystemLibrary("ssl", .{});
+        http2_mod.linkSystemLibrary("crypto", .{});
+        const nghttp2_c_flags: []const []const u8 = if (target.result.os.tag == .linux)
+            &.{
+                "-DBUILDING_NGHTTP2",
+                "-DNGHTTP2_STATICLIB",
+                "-DHAVE_ARPA_INET_H",
+                "-DHAVE_NETINET_IN_H",
+                "-DHAVE_CLOCK_GETTIME",
+                "-DHAVE_DECL_CLOCK_MONOTONIC",
+            }
+        else
+            &.{ "-DBUILDING_NGHTTP2", "-DNGHTTP2_STATICLIB" };
+        http2_mod.addCSourceFiles(.{
+            .root = nghttp2_dep.path("nghttp2-534b74b72524e962c18c7146470914632ca7eb2d/lib"),
+            .files = &.{
+                "nghttp2_pq.c",         "nghttp2_map.c",             "nghttp2_queue.c",         "nghttp2_frame.c",
+                "nghttp2_buf.c",        "nghttp2_stream.c",          "nghttp2_outbound_item.c", "nghttp2_session.c",
+                "nghttp2_submit.c",     "nghttp2_helper.c",          "nghttp2_alpn.c",          "nghttp2_hd.c",
+                "nghttp2_hd_huffman.c", "nghttp2_hd_huffman_data.c", "nghttp2_version.c",       "nghttp2_priority_spec.c",
+                "nghttp2_option.c",     "nghttp2_callbacks.c",       "nghttp2_mem.c",           "nghttp2_http.c",
+                "nghttp2_rcbuf.c",      "nghttp2_extpri.c",          "nghttp2_ratelim.c",       "nghttp2_time.c",
+                "nghttp2_debug.c",      "sfparse.c",
+            },
+            .flags = nghttp2_c_flags,
+        });
+        const http2_tests = b.addTest(.{ .root_module = http2_mod });
+        const http2_test_run = b.addRunArtifact(http2_tests);
+        const http2_test_step = b.step("test-http2", "Run experimental nghttp2 adapter tests");
+        http2_test_step.dependOn(&http2_test_run.step);
+        const http2_step = b.step("http2", "Compile the experimental nghttp2 adapter");
+        http2_step.dependOn(&http2_tests.step);
+
+        const probe_module = b.createModule(.{
+            .root_source_file = b.path("examples/http2_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zoda", .module = mod },
+                .{ .name = "zoda-http2", .module = http2_mod },
+            },
+        });
+        const probe_exe = b.addExecutable(.{ .name = "zoda-http2-probe", .root_module = probe_module });
+        b.installArtifact(probe_exe);
+        const build_probe_step = b.step("build-http2-probe", "Compile the one-connection HTTP/2 probe server");
+        build_probe_step.dependOn(&probe_exe.step);
+        const probe_run = b.addRunArtifact(probe_exe);
+        probe_run.addPassthruArgs();
+        const probe_step = b.step("http2-probe", "Run a one-connection experimental HTTP/2 server (h2c or TLS/h2)");
+        probe_step.dependOn(&probe_run.step);
+    }
 
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function
