@@ -916,9 +916,13 @@ zig build test-hardening -Doptimize=ReleaseSafe --summary all   # 10/10
 ### §4.2.6 Phase 2c HTTP/2 feasibility — issue #19
 
 **Outcome: HTTP/1.1 only.** Zoda supports HTTP/1.0 and HTTP/1.1 over cleartext
-TCP. It does not support HTTP/2 in any form: not prior-knowledge h2c, not the
+TCP and optional native TLS (HTTP/1.1 ALPN). It does not support HTTP/2 in any form: not prior-knowledge h2c, not the
 h2c `Upgrade`, and not h2 over TLS. No adapter is chosen or scheduled, and
 HTTP/2 does not block the first HTTP/1.1 release.
+
+**Current TLS note (issue #110):** native TLS is now implemented separately
+through pinned OpenSSL 3.5.10 (ADR-0004). It negotiates `http/1.1` only; this
+does not add HTTP/2 framing or h2 ALPN routing.
 
 The pinned transport has no HTTP/2 server support. The primary documentation
 is the Zig 0.16.0 standard library source (`zig env` → `lib_dir`):
@@ -928,7 +932,8 @@ is the Zig 0.16.0 standard library source (`zig env` → `lib_dir`):
 - `std/http/Server.zig` `Request.Head.parse`: any request-line version other
   than `HTTP/1.0` or `HTTP/1.1` returns `error.HttpHeadersInvalid`. The RFC 9113
   client preface (`PRI * HTTP/2.0`) is therefore a malformed HTTP/1 request.
-- `std/crypto/tls.zig` exports only `Client`. With no TLS server, there is no
+- `std/crypto/tls.zig` exports only `Client`; native TLS uses the external
+  OpenSSL adapter. That endpoint negotiates `http/1.1` only, so there is no
   ALPN path to negotiate `h2`, which is how browsers reach HTTP/2.
 
 No upstream issue for HTTP/2 server support in `std.http` was found as of
@@ -939,8 +944,9 @@ Supporting HTTP/2 would mean writing framing, HPACK, stream multiplexing, and
 flow control ourselves, or depending on an external library. The first is the
 partial protocol parser this phase forbids. Both would replace, not extend, the
 pinned transport, and the buffered-only response contract (§4.2.5) does not
-map onto per-stream flow control. Deployments that need HTTP/2 or TLS should
-terminate them at a reverse proxy that speaks HTTP/1.1 to Zoda.
+map onto per-stream flow control. Deployments that need HTTP/2, or native TLS
+on a target outside the supported matrix, should terminate at a reverse proxy
+that speaks HTTP/1.1 to Zoda.
 
 Current behavior, pinned by `src/transport.zig` test "HTTP/2 prior knowledge
 and h2c upgrade stay HTTP/1.1 only":

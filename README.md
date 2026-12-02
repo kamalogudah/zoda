@@ -11,7 +11,9 @@ explicitly. It targets JSON APIs and server-rendered sites.
 
 > **Status:** early development. The router, app dispatch, buffered
 > responses, JSON plugin, embedded HTML templates, and a hardened HTTP/1.1 socket server are
-> implemented and tested. The roadmap is in [`zoda_plan.md`](zoda_plan.md).
+> implemented and tested. The socket server supports native HTTP/1.1 TLS on
+> `x86_64-linux-gnu`; HTTP/2 remains unsupported. The roadmap is in
+> [`zoda_plan.md`](zoda_plan.md).
 
 ## Requirements
 
@@ -25,6 +27,9 @@ explicitly. It targets JSON APIs and server-rendered sites.
 
   Other Zig versions are not supported.
 - Primary platform: `x86_64-linux-gnu`. Other targets are best-effort.
+- Native TLS builds the pinned OpenSSL 3.5.10 source and requires Perl, `make`,
+  and a C compiler on the build host. No system OpenSSL development package is
+  used.
 
 [`PLATFORM.md`](PLATFORM.md) covers installation, the allocator and threading
 contracts, and validation evidence.
@@ -40,6 +45,7 @@ example and measured results.
 
 ```sh
 zig build                                        # library + demo executable
+zig build openssl                                # build pinned OpenSSL provider
 zig build test                                   # unit and acceptance tests
 zig build test-examples                          # compiling ADR §5 API example
 zig build test-hardening -Doptimize=ReleaseSafe  # adversarial HTTP/1.1 tests over real sockets

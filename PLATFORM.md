@@ -39,6 +39,21 @@ Other targets are best-effort only and are not CI-covered: no guarantees are
 made for macOS, Windows, other architectures, or musl builds until a later
 ADR extends the support matrix.
 
+### Native TLS build
+
+The TLS provider is OpenSSL 3.5.10 LTS, fetched from its immutable release
+archive and content-hash pinned in `build.zig.zon`. The normal build compiles
+the pinned source into static `libssl.a` and `libcrypto.a`; it does not use
+host-installed OpenSSL libraries. Building requires Perl, `make`, and a C
+compiler. TLS is supported only on the primary `x86_64-linux-gnu` target. The
+TLS integration and handshake tests run in CI on that target.
+
+OpenSSL upstream security advisories are monitored. Update the pinned release
+and package hash promptly when a security fix is published, record the reviewed
+release in [ADR-0004](adr_0004_tls_provider.md), and require the full TLS-enabled
+CI run before merging the update. OpenSSL 3.5 is an LTS branch currently
+supported upstream through 2030-04-08.
+
 **Static-file confinement** (`zoda.static`, ADR-0001 §4.2.11) requires Linux
 5.6 or later for `openat2(2)` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
 RESOLVE_NO_MAGICLINKS`. CI's `ubuntu-latest` kernels qualify. On every other
@@ -83,6 +98,7 @@ following must all pass:
 zig version                 # 0.17.1
 zig fmt --check build.zig src
 zig build                   # compiles the library, executable, and tests
+zig build openssl            # builds the pinned TLS provider
 zig build test              # runs library + executable test suites
 ./zig-out/bin/zoda          # smoke-run the demo executable
 ```

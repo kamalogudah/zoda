@@ -15,6 +15,7 @@
 //! for each sequential request.
 const std = @import("std");
 const transport = @import("transport.zig");
+const tls = @import("tls.zig");
 
 const Io = std.Io;
 const net = Io.net;
@@ -71,6 +72,9 @@ pub const Config = struct {
     handler_budget: ?Io.Clock.Duration = null,
     /// Optional caller-owned counters. When null, `serve` keeps private ones.
     stats: ?*Stats = null,
+    /// Enables native HTTPS. Certificate and private-key files are loaded and
+    /// validated before `serve` accepts any connections.
+    tls: ?tls.Config = null,
 };
 
 /// Live admission counters. `active` is the admission count itself, so it
@@ -131,6 +135,12 @@ pub fn serve(
     app: *const AppType,
     config: Config,
 ) !void {
+    var tls_context: ?tls.Context = if (config.tls) |tls_config|
+        try tls.Context.init(allocator, tls_config)
+    else
+        null;
+    defer if (tls_context) |*context| context.deinit();
+
     var local_stats: Stats = .{};
     const stats = config.stats orelse &local_stats;
     const active = &stats.active;
@@ -150,6 +160,7 @@ pub fn serve(
         config: Config,
         active: *std.atomic.Value(usize),
         stats: *Stats,
+        tls_context: ?*tls.Context,
 
         fn run(context: *@This()) Io.Cancelable!void {
             // Released last: a zero admission count implies every
@@ -172,6 +183,19 @@ pub fn serve(
                 &write_buffer,
                 context.config,
             );
+            var tls_connection: ?tls.Connection = null;
+            defer if (tls_connection) |*connection| connection.deinit();
+            if (context.tls_context) |tls_server| {
+                tls_connection = tls_server.connection(context.connection.stream.socket.handle) catch return;
+                connection_io.tls_connection = &tls_connection.?;
+                const handshake_remaining = connection_io.deadline.durationFromNow(context.io).raw.nanoseconds;
+                if (handshake_remaining <= 0) return;
+                tls_connection.?.handshake(
+                    context.connection.stream.socket.handle,
+                    @intCast(@min(handshake_remaining, std.math.maxInt(u64))),
+                ) catch return;
+                connection_io.handshake_header_deadline = true;
+            }
             var http_server = std.http.Server.init(
                 &connection_io.reader,
                 &connection_io.writer,
@@ -244,6 +268,7 @@ pub fn serve(
             .config = config,
             .active = active,
             .stats = stats,
+            .tls_context = if (tls_context) |*tls_server| tls_server else null,
         };
         connections.concurrent(io, Context.run, .{context}) catch |err| {
             allocator.destroy(context);
@@ -347,6 +372,8 @@ const ConnectionIo = struct {
     writer: Io.Writer,
     read_error: ?ReadError = null,
     write_error: ?WriteError = null,
+    tls_connection: ?*tls.Connection = null,
+    handshake_header_deadline: bool = false,
 
     const ReadError = net.Stream.Reader.Error || Io.ConcurrentError || error{Timeout};
     const WriteError = net.Stream.Writer.Error || Io.ConcurrentError || error{Timeout};
@@ -387,6 +414,11 @@ const ConnectionIo = struct {
 
     fn beginHeader(context: *anyopaque, keep_alive: bool, buffered: bool) void {
         const self: *ConnectionIo = @ptrCast(@alignCast(context));
+        if (self.handshake_header_deadline) {
+            self.handshake_header_deadline = false;
+            self.phase = .header;
+            return;
+        }
         if (keep_alive and !buffered) {
             self.phase = .idle_header;
             self.deadline = deadlineFromNow(self.io, self.config.keep_alive_idle_timeout);
@@ -425,7 +457,16 @@ const ConnectionIo = struct {
             self.read_error = error.Unexpected;
             return error.ReadFailed;
         };
-        const n = readSocket(self.io, self.stream, vectors) catch |err| {
+        const n = if (self.tls_connection) |tls_connection| blk: {
+            const timeout_ns = remainingTimeoutNs(self.io, self.deadline) catch {
+                self.read_error = error.Timeout;
+                return error.ReadFailed;
+            };
+            break :blk tls_connection.read(self.stream.socket.handle, vectors[0], timeout_ns) catch {
+                self.read_error = error.Unexpected;
+                return error.ReadFailed;
+            };
+        } else readSocket(self.io, self.stream, vectors) catch |err| {
             self.read_error = err;
             return error.ReadFailed;
         };
@@ -447,16 +488,47 @@ const ConnectionIo = struct {
             self.write_error = error.Unexpected;
             return error.WriteFailed;
         };
-        const n = writeSocket(self.io, self.stream, writer.buffered(), data, splat) catch |err| {
-            self.write_error = err;
-            return error.WriteFailed;
-        };
+        const n = if (self.tls_connection) |tls_connection|
+            tlsWrite(tls_connection, self.stream.socket.handle, self.deadline, self.io, writer.buffered(), data, splat) catch {
+                self.write_error = error.Unexpected;
+                return error.WriteFailed;
+            }
+        else
+            writeSocket(self.io, self.stream, writer.buffered(), data, splat) catch |err| {
+                self.write_error = err;
+                return error.WriteFailed;
+            };
         return writer.consume(n);
     }
 };
 
+fn tlsWrite(
+    connection: *tls.Connection,
+    socket_fd: c_int,
+    deadline: Io.Clock.Timestamp,
+    io: Io,
+    header: []const u8,
+    data: []const []const u8,
+    splat: usize,
+) !usize {
+    if (header.len != 0) return connection.write(socket_fd, header, try remainingTimeoutNs(io, deadline));
+    if (data.len == 0) return 0;
+    for (data[0 .. data.len - 1]) |bytes| {
+        if (bytes.len != 0) return connection.write(socket_fd, bytes, try remainingTimeoutNs(io, deadline));
+    }
+    if (data.len != 0 and splat != 0 and data[data.len - 1].len != 0)
+        return connection.write(socket_fd, data[data.len - 1], try remainingTimeoutNs(io, deadline));
+    return 0;
+}
+
 fn deadlineFromNow(io: Io, duration: Io.Clock.Duration) Io.Clock.Timestamp {
     return Io.Clock.Timestamp.now(io, .awake).addDuration(duration);
+}
+
+fn remainingTimeoutNs(io: Io, deadline: Io.Clock.Timestamp) error{Timeout}!u64 {
+    const remaining = deadline.durationFromNow(io).raw.nanoseconds;
+    if (remaining <= 0) return error.Timeout;
+    return @intCast(@min(remaining, std.math.maxInt(u64)));
 }
 
 fn setSocketTimeout(handle: net.Socket.Handle, write: bool, deadline: Io.Clock.Timestamp, io: Io) !void {
@@ -739,6 +811,119 @@ test "real socket dispatch failure is generic and closes" {
     try expectSocketResponse(&reader.interface, 500, "Internal Server Error", 21);
     _ = server_future.cancel(io) catch {};
 }
+
+test "TLS serves HTTP/1.1 and negotiates only http/1.1" {
+    const Runner = struct {
+        fn run(allocator: std.mem.Allocator, run_io: Io, run_listener: *net.Server, run_app: *const SocketApp, run_config: Config) !void {
+            return serve(SocketApp, allocator, run_io, run_listener, run_app, run_config);
+        }
+    };
+    const io = std.testing.io;
+    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var stats: Stats = .{};
+    const options = @import("tls_test_options");
+    const app: SocketApp = .{ .response_allocator = std.testing.allocator, .config = .{ .name = "tls-test" }, .plugins = .{}, .route_fn = socketRoute };
+    var server_future = try io.concurrent(Runner.run, .{
+        std.testing.allocator,
+        io,
+        &listener,
+        &app,
+        Config{
+            .tls = .{ .certificate_file = options.certificate_file, .private_key_file = options.private_key_file },
+            .shutdown_grace_period = .{ .raw = .fromMilliseconds(25), .clock = .awake },
+            .stats = &stats,
+        },
+    });
+
+    const client = try net.IpAddress.connect(&listener.socket.address, io, .{ .mode = .stream, .protocol = .tcp });
+    defer client.close(io);
+    const alpn = [_]u8{ 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
+    const tls_client = zoda_tls_test_client_connect(client.socket.handle, &alpn, alpn.len) orelse return error.TestTlsHandshakeFailed;
+    defer zoda_tls_test_client_destroy(tls_client);
+    try std.testing.expect(zoda_tls_test_client_selected_http11(tls_client) == 1);
+
+    const request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    try std.testing.expect(zoda_tls_test_client_write(tls_client, request.ptr, request.len) > 0);
+    var response_buffer: [1024]u8 = undefined;
+    const response_length = zoda_tls_test_client_read(tls_client, &response_buffer, response_buffer.len);
+    try std.testing.expect(response_length > 0);
+    try std.testing.expect(std.mem.startsWith(u8, response_buffer[0..@intCast(response_length)], "HTTP/1.1 200 OK"));
+
+    const h2_socket = try net.IpAddress.connect(&listener.socket.address, io, .{ .mode = .stream, .protocol = .tcp });
+    const h2_alpn = [_]u8{ 2, 'h', '2' };
+    const h2_client = zoda_tls_test_client_connect(h2_socket.socket.handle, &h2_alpn, h2_alpn.len) orelse return error.TestTlsHandshakeFailed;
+    try std.testing.expect(zoda_tls_test_client_selected_http11(h2_client) == 0);
+    zoda_tls_test_client_destroy(h2_client);
+    h2_socket.close(io);
+
+    _ = server_future.cancel(io) catch {};
+    try std.testing.expectEqual(@as(usize, 0), stats.active.load(.acquire));
+}
+
+test "TLS handshake timeout and invalid client data dispatch no request" {
+    const Runner = struct {
+        fn run(allocator: std.mem.Allocator, run_io: Io, run_listener: *net.Server, run_app: *const SocketApp, run_config: Config) !void {
+            return serve(SocketApp, allocator, run_io, run_listener, run_app, run_config);
+        }
+    };
+    const io = std.testing.io;
+    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var stats: Stats = .{};
+    const options = @import("tls_test_options");
+    const app: SocketApp = .{ .response_allocator = std.testing.allocator, .config = .{ .name = "tls-timeout-test" }, .plugins = .{}, .route_fn = socketRoute };
+    var server_future = try io.concurrent(Runner.run, .{
+        std.testing.allocator,
+        io,
+        &listener,
+        &app,
+        Config{
+            .header_timeout = .{ .raw = .fromMilliseconds(40), .clock = .awake },
+            .tls = .{ .certificate_file = options.certificate_file, .private_key_file = options.private_key_file },
+            .shutdown_grace_period = .{ .raw = .fromMilliseconds(25), .clock = .awake },
+            .stats = &stats,
+        },
+    });
+
+    const stalled = try net.IpAddress.connect(&listener.socket.address, io, .{ .mode = .stream, .protocol = .tcp });
+    defer stalled.close(io);
+    var stalled_wait: usize = 0;
+    while (stats.active.load(.acquire) == 0) : (stalled_wait += 1) {
+        try std.testing.expect(stalled_wait < 100);
+        try Io.sleep(io, .fromMilliseconds(2), .awake);
+    }
+    try Io.sleep(io, .fromMilliseconds(70), .awake);
+    try std.testing.expectEqual(@as(usize, 0), stats.active.load(.acquire));
+
+    const invalid = try net.IpAddress.connect(&listener.socket.address, io, .{ .mode = .stream, .protocol = .tcp });
+    defer invalid.close(io);
+    var invalid_buffer: [32]u8 = undefined;
+    var invalid_writer = invalid.writer(io, &invalid_buffer);
+    try invalid_writer.interface.writeAll("not a TLS ClientHello");
+    try invalid_writer.interface.flush();
+    try Io.sleep(io, .fromMilliseconds(20), .awake);
+    try std.testing.expectEqual(@as(usize, 0), stats.active.load(.acquire));
+
+    const forced = try net.IpAddress.connect(&listener.socket.address, io, .{ .mode = .stream, .protocol = .tcp });
+    defer forced.close(io);
+    var forced_wait: usize = 0;
+    while (stats.active.load(.acquire) == 0) : (forced_wait += 1) {
+        try std.testing.expect(forced_wait < 100);
+        try Io.sleep(io, .fromMilliseconds(2), .awake);
+    }
+    _ = server_future.cancel(io) catch {};
+    try std.testing.expectEqual(@as(usize, 0), stats.handlers_completed.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), stats.active.load(.acquire));
+}
+
+extern "c" fn zoda_tls_test_client_connect(socket_fd: c_int, alpn: [*]const u8, alpn_length: c_uint) ?*anyopaque;
+extern "c" fn zoda_tls_test_client_write(client: *anyopaque, buffer: [*]const u8, length: usize) c_int;
+extern "c" fn zoda_tls_test_client_read(client: *anyopaque, buffer: [*]u8, length: usize) c_int;
+extern "c" fn zoda_tls_test_client_selected_http11(client: *anyopaque) c_int;
+extern "c" fn zoda_tls_test_client_destroy(client: *anyopaque) void;
 
 test "stalled handler holds its slot, is observable, and cleans up" {
     const response = @import("response.zig");

@@ -41,6 +41,8 @@ jobs:
       - name: Verify pinned Zig version
         run: |
           test "$(zig version)" = "${{ env.ZIG_VERSION }}"
+      - name: Build pinned OpenSSL provider
+        run: zig build openssl --summary all
       - name: Build
         run: zig build
       - name: Run tests

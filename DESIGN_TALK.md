@@ -188,12 +188,13 @@ measured five valid edits at 1,458–1,663 ms and recovery at 1,665 ms.
 **Shipped:** strict origin-form parsing, nested consuming routes, typed
 registered plugins, ordered middleware, opt-in comptime route wrappers,
 buffered responses, embedded HTML templates, static-file middleware, signed
-cookie sessions and session-bound CSRF, and bounded cleartext HTTP/1.x socket
-service. [Supported surface](SUPPORTED_API.md#supported-surface)
+cookie sessions and session-bound CSRF, and bounded HTTP/1.x socket service
+with optional native TLS on `x86_64-linux-gnu`.
+[Supported surface](SUPPORTED_API.md#supported-surface)
 
-**Unsupported or deferred:** response streaming, native HTTP/2 and TLS,
+**Unsupported or deferred:** response streaming and native HTTP/2,
 automatic 405/`Allow` or HEAD-to-GET fallback, named captures, a route DSL,
-runtime templates, and directory listing. HTTP/2/TLS may terminate at a
+runtime templates, and directory listing. HTTP/2 may terminate at a
 reverse proxy forwarding HTTP/1.1. Streaming needs a separate ADR and a
 demonstrated use; HTTP/2 needs a new transport decision and integration tests.
 Named captures and conveniences wait for a concrete route that justifies them.

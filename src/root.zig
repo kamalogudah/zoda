@@ -32,6 +32,9 @@ pub const transport = @import("transport.zig");
 /// Bounded concurrent socket runtime with total operation deadlines.
 pub const server = @import("server.zig");
 
+/// Native TLS server configuration backed by the pinned OpenSSL provider.
+pub const tls = @import("tls.zig");
+
 /// Application dispatch, typed handler context, and route-wrapper
 /// composition (ADR-0001 §3.2, §3.3, §5.2).
 pub const app = @import("app.zig");
@@ -108,6 +111,7 @@ comptime {
     std.testing.refAllDecls(buffering);
     std.testing.refAllDecls(transport);
     std.testing.refAllDecls(server);
+    std.testing.refAllDecls(tls);
     std.testing.refAllDecls(app);
     std.testing.refAllDecls(timing);
     std.testing.refAllDecls(default_headers);

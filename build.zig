@@ -12,11 +12,33 @@ pub fn build(b: *std.Build) void {
     // means any target is allowed, and the default is native. Other options
     // for restricting supported target set are available.
     const target = b.standardTargetOptions(.{});
+    if (target.result.cpu.arch != .x86_64 or target.result.os.tag != .linux or target.result.abi != .gnu) {
+        @panic("native TLS is currently supported only for x86_64-linux-gnu");
+    }
     // Standard optimization options allow the person running `zig build` to select
     // between Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. Here we do not
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
     const enable_http2 = b.option(bool, "http2", "Build the experimental nghttp2 adapter and tests") orelse false;
+    const openssl_dep = b.dependency("openssl", .{});
+    const openssl_source = openssl_dep.path("openssl-3.5.10");
+    const openssl_build = b.addSystemCommand(&.{ "sh", "-c" });
+    openssl_build.addArg(
+        \\set -eu
+        \\cp -R "$1" "$2/source"
+        \\cd "$2/source"
+        \\perl Configure linux-x86_64 no-shared no-tests no-apps
+        \\make -j2 build_libs
+    );
+    openssl_build.addArg("zoda-openssl");
+    openssl_build.addDirectoryArg(openssl_source);
+    const openssl_output = openssl_build.addOutputDirectoryArg("openssl-build");
+    const openssl_step = b.step("openssl", "Build pinned OpenSSL 3.5.10 static libraries");
+    openssl_step.dependOn(&openssl_build.step);
+    const tls_test_options = b.addOptions();
+    tls_test_options.addOptionPath("certificate_file", openssl_source.path(b, "demos/guide/servercert.pem"));
+    tls_test_options.addOptionPath("private_key_file", openssl_source.path(b, "demos/guide/serverkey.pem"));
+    tls_test_options.addOptionPath("mismatched_key_file", openssl_source.path(b, "demos/guide/rootkey.pem"));
     // It's also possible to define more custom flags to toggle optional features
     // of this build script using `b.option()`. All defined flags (including
     // target and optimize options) will be listed when running `zig build --help`
@@ -41,6 +63,12 @@ pub fn build(b: *std.Build) void {
         // which requires us to specify a target.
         .target = target,
     });
+    mod.link_libc = true;
+    mod.addOptions("tls_test_options", tls_test_options);
+    mod.addIncludePath(openssl_output.path(b, "source/include"));
+    mod.addCSourceFile(.{ .file = b.path("src/tls_openssl.c"), .flags = &.{} });
+    mod.addObjectFile(openssl_output.path(b, "source/libssl.a"));
+    mod.addObjectFile(openssl_output.path(b, "source/libcrypto.a"));
 
     if (enable_http2) {
         const nghttp2_dep = b.lazyDependency("nghttp2", .{}) orelse return;
@@ -56,8 +84,9 @@ pub fn build(b: *std.Build) void {
         http2_mod.addIncludePath(nghttp2_dep.path("nghttp2-534b74b72524e962c18c7146470914632ca7eb2d/lib/includes"));
         http2_mod.addCSourceFile(.{ .file = b.path("src/http2_nghttp2.c"), .flags = &.{} });
         http2_mod.addCSourceFile(.{ .file = b.path("src/http2_tls_openssl.c"), .flags = &.{} });
-        http2_mod.linkSystemLibrary("ssl", .{});
-        http2_mod.linkSystemLibrary("crypto", .{});
+        http2_mod.addIncludePath(openssl_output.path(b, "source/include"));
+        http2_mod.addObjectFile(openssl_output.path(b, "source/libssl.a"));
+        http2_mod.addObjectFile(openssl_output.path(b, "source/libcrypto.a"));
         const nghttp2_c_flags: []const []const u8 = if (target.result.os.tag == .linux)
             &.{
                 "-DBUILDING_NGHTTP2",
@@ -271,12 +300,19 @@ pub fn build(b: *std.Build) void {
     // repeat it under other optimize modes, e.g.
     // `zig build test-hardening -Doptimize=ReleaseSafe`. It gets its own
     // module because `mod` does not take the optimize option.
+    const hardening_module = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    hardening_module.link_libc = true;
+    hardening_module.addOptions("tls_test_options", tls_test_options);
+    hardening_module.addIncludePath(openssl_output.path(b, "source/include"));
+    hardening_module.addCSourceFile(.{ .file = b.path("src/tls_openssl.c"), .flags = &.{} });
+    hardening_module.addObjectFile(openssl_output.path(b, "source/libssl.a"));
+    hardening_module.addObjectFile(openssl_output.path(b, "source/libcrypto.a"));
     const hardening_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/root.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
+        .root_module = hardening_module,
         .filters = &.{"hardening"},
     });
     const hardening_step = b.step("test-hardening", "Run adversarial HTTP/1.1 and resource-recovery tests");

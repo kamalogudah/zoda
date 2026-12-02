@@ -32,6 +32,10 @@
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
     .dependencies = .{
+        .openssl = .{
+            .url = "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+            .hash = "N-V-__8AAEdG1gdQDJqLxoGTwVdqBZfj7gE3HMaQXfuLzhyX",
+        },
         .nghttp2 = .{
             .url = "https://github.com/nghttp2/nghttp2/archive/534b74b72524e962c18c7146470914632ca7eb2d.tar.gz",
             .hash = "N-V-__8AALVKVgA4Oqi8X-xkP7HDKLUlpKn8i_yzavFifn0W",

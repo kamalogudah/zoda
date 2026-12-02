@@ -372,8 +372,27 @@ dotfiles, and no URL prefix (`max_file_bytes` itself is unbounded). Session
 keys, clock, and lifetime have no usable defaults; supply all
 three explicitly.
 
-HTTP/2, native TLS, automatic 405/`Allow`, named captures, and a route DSL are
-unsupported. HEAD-to-GET matching is opt-in per route through
+HTTP/2, automatic 405/`Allow`, named captures, and a route DSL are unsupported.
+Native TLS is supported on `x86_64-linux-gnu` through OpenSSL 3.5.10. Set
+`server.Config.tls` to certificate-chain and private-key PEM file paths;
+`serve` loads and validates both before it accepts connections, negotiates only
+`http/1.1`, and counts the handshake against the initial header deadline.
+OpenSSL loads the files into the server TLS context; Zoda does not retain the
+path slices after `serve` initialization. Certificate/key rotation requires a
+server restart. Keep private-key files readable only by the service account.
+Configure it on the existing server entrypoint:
+
+```zig
+try zoda.server.serve(App, allocator, io, &listener, &app, .{
+    .tls = .{
+        .certificate_file = "certs/fullchain.pem",
+        .private_key_file = "certs/private-key.pem",
+    },
+});
+```
+
+For other targets or externally managed TLS, terminate HTTPS at a reverse
+proxy and forward HTTP/1.1. HEAD-to-GET matching is opt-in per route through
 `Request.isGetOrHead()`; without it, an unmatched HEAD is a 404. Static index-file lookup is opt-in with
 `static.Config.index_file` (default `null`); directory URLs without an index
 fall through, and a slashless directory URL redirects to its trailing-slash

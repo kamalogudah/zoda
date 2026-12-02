@@ -94,7 +94,7 @@ A trailer-only `Authorization`, `Cookie`, `X-CSRF-Token`, or custom identity hea
 
 1. Separate trailers from headers and add regression coverage, including tests through the deployment proxy.
 2. Define revocation requirements and implement them for authenticated applications; verify guard/CSRF coverage before deployment.
-3. Enforce HTTPS at the deployment boundary and restrict direct backend access. Native TLS is explicitly unsupported in `SUPPORTED_API.md`.
+3. Enforce HTTPS at the deployment boundary and restrict direct backend access. Native TLS is available on `x86_64-linux-gnu`; reverse-proxy termination remains supported.
 4. Add application work budgets, operational rate controls, and overload monitoring; keep SSR within a trusted boundary.
 5. Pin CI actions, minimize CI permissions, and extend adversarial testing with parser fuzzing and proxy differential tests.
 

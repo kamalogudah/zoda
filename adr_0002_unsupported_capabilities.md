@@ -62,8 +62,8 @@ The following constraints from ADR-0001 apply to every option below:
 
 Recommended order: 1 → 2 → 4 → 3. After that, 5 and 6 when a concrete route
 or app needs them. Then 7. Then 8 and 9, only with a maintained dependency.
-Until 8 and 9 land, a reverse proxy remains the supported deployment for TLS
-and HTTP/2.
+Native TLS is supported after its provider ADR; until HTTP/2 lands, a reverse
+proxy remains the supported deployment for HTTP/2.
 
 ## 3. Low tier
 
@@ -281,10 +281,17 @@ buffered responses, and the docs must say so.
 
 ### 5.2 Native TLS
 
-**Current state.** Zig 0.16 `std.crypto.tls` provides only `Client` (ADR-0001
-§4.2.6). No TLS server exists in the pinned toolchain.
+**Dependency decision:** [ADR-0004](adr_0004_tls_provider.md) approves pinned
+OpenSSL 3.5.10 LTS source for implementation, subject to the documented Zig
+0.17.1 build and TLS-handshake CI gates. Reverse-proxy termination remains a
+supported deployment.
 
-**Options.**
+**Current state.** `server.Config.tls` uses the OpenSSL 3.5.10 adapter in
+`src/tls.zig` / `src/tls_openssl.c`. The handshake precedes HTTP parsing and
+uses the initial header deadline. ALPN selects only `http/1.1`; HTTP/2 remains
+unsupported.
+
+**Options recorded before ADR-0004.**
 
 - **A. Wait for `std`.** No dependency is added. Revisit when a pinned Zig
   release ships a TLS server.
@@ -294,10 +301,10 @@ buffered responses, and the docs must say so.
   - how the build handles the library (`build.zig.zon` pinning)
   - the platform matrix in `PLATFORM.md`
 
-**Required either way.**
+**Implementation contract.**
 
-- A `tls` option in `server.Config`, with certificate and key loading,
-  validated at startup.
+- The `tls` option in `server.Config` accepts certificate and key paths, loaded
+  and validated before the server accepts connections.
 - A `std.Io.Reader`/`Writer` wrapper inserted in `ConnectionIo`
   (`src/server.zig`) beneath `transport.serveConnection`. The transport stays
   unaware of TLS.
@@ -306,8 +313,8 @@ buffered responses, and the docs must say so.
 - ALPN advertises only `http/1.1` until §5.3 lands.
 - Certificate rotation without restart is out of scope for the first cut.
 
-**Recommendation.** Option A. Keep the reverse proxy as the supported
-deployment.
+**Decision.** OpenSSL source pinning is approved by ADR-0004 and implemented for
+the primary platform. Reverse-proxy TLS termination remains supported.
 
 ### 5.3 HTTP/2
 

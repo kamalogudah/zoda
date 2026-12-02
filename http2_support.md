@@ -62,6 +62,10 @@ runtime design stage.
 
 ## TLS and protocol negotiation
 
+**Current status:** issue #110 adds native OpenSSL TLS to the existing HTTP/1
+server on `x86_64-linux-gnu`. The endpoint negotiates `http/1.1` only; this
+HTTP/2 proposal still needs an explicit h2-capable TLS routing integration.
+
 The upstream HTTP/2 core is transport-neutral and its documented TLS support is
 provided by an external adapter. HTTP/2 over TLS requires a TLS endpoint that
 negotiates ALPN `h2`. HTTP/1.1 and HTTP/2 on the same public TLS port therefore
@@ -77,8 +81,9 @@ mode:
 - **TLS front end:** a proxy terminates TLS/ALPN and forwards HTTP/1 to the
   existing Zoda server or HTTP/2 to Zoda's HTTP/2 listener. Do not assume the
   proxy's origin protocol without configuring it explicitly.
-- **Native TLS:** defer until a TLS provider, certificate/configuration API,
-  ALPN selection, shutdown behavior, and dependency/security policy are chosen.
+- **Native TLS:** the HTTP/1 server now provides this through the pinned
+  OpenSSL provider, with certificate configuration, deadlines, cleanup, and
+  `http/1.1` ALPN. It does not select or route `h2`.
 
 The first implementation should not claim native HTTPS support unless the
 native TLS path is actually implemented and tested.
