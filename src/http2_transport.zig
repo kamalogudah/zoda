@@ -6,6 +6,8 @@
 //! without sending and answered with 501.
 const std = @import("std");
 const zoda = @import("zoda");
+const Io = std.Io;
+const net = Io.net;
 
 const CField = extern struct {
     name: [*]const u8,
@@ -58,10 +60,15 @@ extern "c" fn zoda_http2_session_next_output(
     session: *CSession,
     data: *?[*]const u8,
 ) isize;
-extern "c" fn zoda_http2_serve_tls(
-    socket_fd: c_int,
+const TlsContext = opaque {};
+extern "c" fn zoda_http2_tls_context_new(
     certificate_file: [*:0]const u8,
     private_key_file: [*:0]const u8,
+) ?*TlsContext;
+extern "c" fn zoda_http2_tls_context_del(context: *TlsContext) void;
+extern "c" fn zoda_http2_serve_tls(
+    tls_context: *TlsContext,
+    socket_fd: c_int,
     context: ?*anyopaque,
     dispatch: DispatchFn,
     max_concurrent_streams: usize,
@@ -72,6 +79,213 @@ extern "c" fn zoda_http2_serve_tls(
     reset_burst: u64,
     reset_rate: u64,
 ) c_int;
+
+/// Production h2-only TLS listener settings. It bounds simultaneous accepted
+/// sockets; the nghttp2 per-connection limits are supplied separately.
+pub const ServerConfig = struct {
+    limits: Limits = .default,
+    max_connections: usize = 128,
+    io_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(10), .clock = .awake },
+    shutdown_grace_period: Io.Clock.Duration = .{ .raw = .fromSeconds(10), .clock = .awake },
+    stats: ?*ServerStats = null,
+};
+
+pub const ServerStats = struct {
+    active: std.atomic.Value(usize) = .init(0),
+    peak: std.atomic.Value(usize) = .init(0),
+    admitted: std.atomic.Value(usize) = .init(0),
+    rejected: std.atomic.Value(usize) = .init(0),
+};
+
+const H2Connection = struct {
+    stream: net.Stream,
+    next: ?*H2Connection = null,
+};
+
+const H2Registry = struct {
+    mutex: Io.Mutex = .init,
+    first: ?*H2Connection = null,
+
+    fn add(self: *H2Registry, connection: *H2Connection, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        connection.next = self.first;
+        self.first = connection;
+    }
+
+    fn remove(self: *H2Registry, connection: *H2Connection, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var cursor = &self.first;
+        while (cursor.*) |current| {
+            if (current == connection) {
+                cursor.* = current.next;
+                return;
+            }
+            cursor = &current.next;
+        }
+    }
+
+    fn shutdownAll(self: *H2Registry, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var cursor = self.first;
+        while (cursor) |connection| : (cursor = connection.next) {
+            connection.stream.shutdown(io, .both) catch {};
+        }
+    }
+};
+
+fn reserveH2(stats: *ServerStats, limit: usize) bool {
+    var active = stats.active.load(.acquire);
+    while (active < limit) {
+        if (stats.active.cmpxchgWeak(active, active + 1, .acq_rel, .acquire)) |observed| {
+            active = observed;
+        } else {
+            _ = stats.admitted.fetchAdd(1, .monotonic);
+            _ = stats.peak.fetchMax(active + 1, .monotonic);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn shutdownH2(group: *Io.Group, registry: *H2Registry, stats: *ServerStats, io: Io, grace: Io.Clock.Duration) void {
+    if (stats.active.load(.acquire) != 0) {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        grace.sleep(io) catch {};
+        registry.shutdownAll(io);
+    }
+    group.cancel(io);
+}
+
+fn sentinelPath(allocator: std.mem.Allocator, path: []const u8) ![:0]u8 {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null)
+        return error.InvalidTlsConfiguration;
+    const copy = try allocator.allocSentinel(u8, path.len, 0);
+    @memcpy(copy, path);
+    return copy;
+}
+
+fn setTimeout(socket: net.Socket.Handle, duration: Io.Clock.Duration) !void {
+    if (comptime @import("builtin").os.tag == .windows) return error.UnsupportedPlatform;
+    const nanos = @max(duration.raw.nanoseconds, 1_000);
+    const timeout = std.posix.timeval{
+        .sec = @intCast(@divFloor(nanos, std.time.ns_per_s)),
+        .usec = @intCast(@divFloor(@mod(nanos, std.time.ns_per_s), std.time.ns_per_us)),
+    };
+    const bytes = std.mem.asBytes(&timeout);
+    try std.posix.setsockopt(socket, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, bytes);
+    try std.posix.setsockopt(socket, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, bytes);
+}
+
+/// Serves HTTP/2 over a dedicated TLS listener. The TLS context (certificate
+/// chain and matching key) is validated before accepting. TLS offers h2 only;
+/// HTTP/1.1 and absent ALPN are closed without protocol fallback. The caller
+/// owns the listener and must use a thread-safe allocator.
+pub fn serveTls(
+    comptime App: type,
+    allocator: std.mem.Allocator,
+    io: Io,
+    listener: *net.Server,
+    app: *const App,
+    certificate_file: []const u8,
+    private_key_file: []const u8,
+    config: ServerConfig,
+) !void {
+    if (config.max_connections == 0) return error.InvalidServerConfiguration;
+    const certificate = try sentinelPath(allocator, certificate_file);
+    defer allocator.free(certificate);
+    const private_key = try sentinelPath(allocator, private_key_file);
+    defer allocator.free(private_key);
+    const tls_context = zoda_http2_tls_context_new(certificate.ptr, private_key.ptr) orelse
+        return error.InvalidTlsConfiguration;
+    defer zoda_http2_tls_context_del(tls_context);
+
+    var local_stats: ServerStats = .{};
+    const stats = config.stats orelse &local_stats;
+    var group: Io.Group = .init;
+    var registry: H2Registry = .{};
+    errdefer {
+        registry.shutdownAll(io);
+        group.cancel(io);
+    }
+
+    const Task = struct {
+        allocator: std.mem.Allocator,
+        io: Io,
+        stream: *H2Connection,
+        registry: *H2Registry,
+        active: *std.atomic.Value(usize),
+        tls_context: *TlsContext,
+        app: *const App,
+        config: ServerConfig,
+
+        fn run(task: *@This()) Io.Cancelable!void {
+            defer _ = task.active.fetchSub(1, .acq_rel);
+            defer task.allocator.destroy(task);
+            defer task.allocator.destroy(task.stream);
+            defer task.stream.stream.close(task.io);
+            defer task.registry.remove(task.stream, task.io);
+
+            setTimeout(task.stream.stream.socket.handle, task.config.io_timeout) catch return;
+            var adapter = Adapter(App).init(task.allocator, task.app, task.config.limits) catch return;
+            defer adapter.deinit();
+            adapter.serveTlsContext(task.stream.stream.socket.handle, task.tls_context) catch {};
+        }
+    };
+
+    while (true) {
+        const stream = listener.accept(io) catch |err| switch (err) {
+            error.SocketNotListening => break,
+            error.Canceled => {
+                shutdownH2(&group, &registry, stats, io, config.shutdown_grace_period);
+                return error.Canceled;
+            },
+            else => return err,
+        };
+        if (!reserveH2(stats, config.max_connections)) {
+            _ = stats.rejected.fetchAdd(1, .monotonic);
+            stream.close(io);
+            continue;
+        }
+        const connection = allocator.create(H2Connection) catch |err| {
+            _ = stats.active.fetchSub(1, .acq_rel);
+            stream.close(io);
+            return err;
+        };
+        connection.* = .{ .stream = stream };
+        registry.add(connection, io);
+        const task = allocator.create(Task) catch |err| {
+            registry.remove(connection, io);
+            connection.stream.close(io);
+            allocator.destroy(connection);
+            _ = stats.active.fetchSub(1, .acq_rel);
+            return err;
+        };
+        task.* = .{
+            .allocator = allocator,
+            .io = io,
+            .stream = connection,
+            .registry = &registry,
+            .active = &stats.active,
+            .tls_context = tls_context,
+            .app = app,
+            .config = config,
+        };
+        group.concurrent(io, Task.run, .{task}) catch |err| {
+            registry.remove(connection, io);
+            connection.stream.close(io);
+            allocator.destroy(connection);
+            allocator.destroy(task);
+            _ = stats.active.fetchSub(1, .acq_rel);
+            return err;
+        };
+    }
+
+    shutdownH2(&group, &registry, stats, io, config.shutdown_grace_period);
+}
 
 pub const Limits = struct {
     request: zoda.request.Limits = .default,
@@ -204,10 +418,16 @@ pub fn Adapter(comptime App: type) type {
             certificate_file: [:0]const u8,
             private_key_file: [:0]const u8,
         ) !void {
+            const tls_context = zoda_http2_tls_context_new(certificate_file.ptr, private_key_file.ptr) orelse
+                return error.InvalidTlsConfiguration;
+            defer zoda_http2_tls_context_del(tls_context);
+            try self.serveTlsContext(socket_fd, tls_context);
+        }
+
+        fn serveTlsContext(self: *Self, socket_fd: c_int, tls_context: *TlsContext) !void {
             const rv = zoda_http2_serve_tls(
+                tls_context,
                 socket_fd,
-                certificate_file.ptr,
-                private_key_file.ptr,
                 self.context,
                 dispatch,
                 self.context.limits.max_concurrent_streams,
@@ -444,4 +664,16 @@ test "nghttp2 adapter dispatches bounded origin-form requests and filters respon
     ));
     try std.testing.expectEqual(@as(u16, 413), response.status);
     try std.testing.expectEqual(@as(usize, 1), calls);
+}
+
+test "HTTP/2 runtime admission remains within its configured connection limit" {
+    var stats: ServerStats = .{};
+    try std.testing.expect(reserveH2(&stats, 2));
+    try std.testing.expect(reserveH2(&stats, 2));
+    try std.testing.expect(!reserveH2(&stats, 2));
+    try std.testing.expectEqual(@as(usize, 2), stats.active.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), stats.peak.load(.acquire));
+    _ = stats.active.fetchSub(1, .acq_rel);
+    try std.testing.expect(reserveH2(&stats, 2));
+    try std.testing.expectEqual(@as(usize, 3), stats.admitted.load(.acquire));
 }

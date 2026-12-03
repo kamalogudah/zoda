@@ -1,6 +1,6 @@
 # HTTP/2 support plan
 
-**Status:** Experimental implementation in progress
+**Status:** Experimental opt-in production listener available on the primary target
 **Scope:** Add HTTP/2 as an additional Zoda server transport while retaining the existing HTTP/1.x transport.  
 **Protocol implementation:** [nghttp2](https://nghttp2.org/) through a narrow C adapter
 **Dependency:** nghttp2 commit `534b74b72524e962c18c7146470914632ca7eb2d`, archive hash `N-V-__8AALVKVgA4Oqi8X-xkP7HDKLUlpKn8i_yzavFifn0W` (lazy, opt-in)
@@ -63,12 +63,13 @@ runtime design stage.
 
 ## TLS and protocol negotiation
 
-**Current mode:** an experimental dedicated native TLS listener negotiates
-`h2` using the pinned OpenSSL provider. It intentionally does not negotiate
-`http/1.1`; applications needing both protocols route by ALPN at a proxy or use
-separate listeners. The one-connection probe also supports cleartext
-prior-knowledge h2c for local tests. h2c is not a browser-facing substitute for
-HTTPS/ALPN. This opt-in implementation is limited to `x86_64-linux-gnu`.
+**Current mode:** `http2_transport.serveTls` runs a bounded concurrent listener
+and negotiates `h2` only using the pinned OpenSSL provider. It validates the
+certificate chain and matching private key before accepting, applies socket
+read/write timeouts, tracks admitted connections, and drains then shuts down
+connections during listener shutdown. The HTTP/1 production listener remains
+independently available and negotiates `http/1.1` only. Neither listener
+provides shared-port ALPN routing.
 
 The upstream HTTP/2 core is transport-neutral and its documented TLS support is
 provided by an external adapter. HTTP/2 over TLS requires a TLS endpoint that
@@ -76,21 +77,41 @@ negotiates ALPN `h2`. HTTP/1.1 and HTTP/2 on the same public TLS port therefore
 need a TLS/ALPN layer that can route a negotiated connection to the correct
 protocol implementation.
 
-Deployment mode selected for the experimental implementation:
+### Initial deployment contract (support decision for #114)
 
-- **Separate listeners:** HTTP/1 and HTTP/2 use different addresses/ports;
-  HTTP/2 may initially be cleartext for local/testing use, with TLS terminated
-  by a proxy in production.
+The supported initial production topology is **(a), dedicated TLS listeners
+per protocol**. `http2_transport.serveTls` serves the h2-only listener and the
+existing `server.serve` remains HTTP/1.1-only. There is no shared-port ALPN
+dispatcher. Clients offering no ALPN or only unsupported protocols are closed
+without falling back to HTTP/1.1. The h2 listener's `ServerConfig.max_connections`
+bounds concurrent sockets; `io_timeout` bounds blocking TLS I/O, and shutdown
+waits for the grace interval before shutting down active sockets. TLS material
+is validated before accept; rotation requires listener restart.
+
+A TLS-terminating proxy may still be used, with the origin protocol explicitly
+configured as HTTP/1.1 or HTTP/2 prior-knowledge cleartext. That cleartext hop
+must be private/trusted or tunnel-protected. Do not infer origin protocol from
+`X-Forwarded-Proto`, `Forwarded`, or any other request header; Zoda does not
+trust such headers by default.
+
+The probe also supports cleartext prior-knowledge h2c for local tests. h2c is
+only appropriate on loopback or a deliberately trusted cleartext hop; it is not
+a browser-facing substitute for HTTPS/ALPN. This opt-in implementation is
+limited to `x86_64-linux-gnu`.
+
+Historical implementation notes:
+
+- Separate listeners do not imply support for a shared address/port.
 - **TLS front end:** a proxy terminates TLS/ALPN and forwards HTTP/1 to the
-  existing Zoda server or HTTP/2 to Zoda's HTTP/2 listener. Do not assume the
-  proxy's origin protocol without configuring it explicitly.
+  existing Zoda server or HTTP/2 to the h2 origin using explicitly configured
+  origin protocol settings.
 - **Native TLS:** the HTTP/1 server now provides this through the pinned
   OpenSSL provider, with certificate configuration, deadlines, cleanup, and
   `http/1.1` ALPN. It does not select or route `h2`.
 
-The probe is not a production listener: it handles one connection and does not
-configure socket deadlines or a multi-connection admission loop. Native TLS
-support remains experimental until the ALPN path is tested with a real client.
+The probe remains a one-connection local smoke-test utility. Use
+`zig build http2-server -Dhttp2=true -- cert.pem key.pem 18443` for the bounded
+TLS listener.
 
 ## Dependency compatibility gate
 
@@ -134,16 +155,15 @@ without weakening ownership or bounds:
   self-contained source and rejects reference-bearing state; Zoda's current
   stream source uses a context pointer and callbacks. Do not force this into an
   unsafe or lifetime-ambiguous adapter.
-- Native TLS and ALPN integration.
 - h2c upgrade handling or automatic negotiation on a cleartext socket.
 - HTTP/2-specific server push or APIs that change route/application semantics.
 
 ## Correctness and concurrency requirements
 
-- HTTP/2 concurrent streams may dispatch concurrently. Verify that Zoda plugin
-  instances, application state, and response/request allocators are safe for
-  concurrent use, or isolate mutable state per stream. A `const` app pointer
-  alone does not make plugin state thread-safe.
+- Each connection has independent nghttp2/session and request adapter state.
+  Handlers on one connection are dispatched synchronously by nghttp2; separate
+  connection tasks may dispatch concurrently. App/plugin shared mutable state
+  must be thread-safe, and the runtime allocator must be thread-safe.
 - Keep Zoda's strict origin-form path/query parsing and request size limits;
   protocol parsing must not bypass them.
 - Do not copy HTTP/2 pseudo-headers into `Request.headers`.
@@ -179,8 +199,9 @@ without weakening ownership or bounds:
   successful route, a 404, a request body, repeated response headers, and
   concurrent streams.
 - Verify the HTTP/1 test suite remains unchanged and passes.
-- If a TLS/ALPN mode is included, test negotiation of both `h2` and `http/1.1`
-  and confirm the selected protocol reaches the matching server implementation.
+- TLS real-client tests validate the certificate, `h2` request handling,
+  rejection of HTTP/1.1-only ALPN, absent ALPN, malformed handshakes, startup
+  key mismatch, concurrent connections, admission bounds, and teardown.
 - Add the relevant checks to CI only after local compatibility and integration
   behavior are established.
 
@@ -197,17 +218,13 @@ without weakening ownership or bounds:
    existing HTTP/1 regression behavior.
 5. **Documentation and support contract:** update README, platform/support
    documentation, and CI only after the supported deployment mode is decided.
-6. **Streaming/TLS follow-ups:** add only after their API and ownership
-   boundaries are designed and tested.
+6. **Streaming follow-up:** add only after its API and ownership boundaries are
+   designed and tested.
 
-## Decisions required before implementation
+## Decisions recorded
 
-- Is the first supported HTTP/2 mode cleartext behind a TLS-terminating proxy,
-  a separate cleartext listener, or native TLS with ALPN?
-- Should HTTP/1 and HTTP/2 listeners run in one process, or can deployment
-  provide separate processes/front-end routing?
-- Is the external `http2.zig` dependency acceptable given its current
-  work-in-progress status and Zig-version mismatch, subject to the compatibility
-  gate above?
-- Is buffered-only HTTP/2 an acceptable first release, with Zoda streamed
-  responses explicitly deferred?
+- Dedicated h2-only TLS listener per protocol; no mixed ALPN on a shared Zoda
+  socket. See [ADR-0005](adr_0005_http2_deployment.md).
+- nghttp2 remains the pinned framing/HPACK implementation; the listener owns
+  TLS, bounded connection admission, socket timeouts, and shutdown.
+- Buffered responses are supported; Zoda `BodyStream` responses map to 501.

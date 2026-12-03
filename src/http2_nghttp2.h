@@ -26,6 +26,7 @@ typedef int (*zoda_http2_dispatch_fn)(
     zoda_http2_response *response);
 
 typedef struct zoda_http2_session zoda_http2_session;
+typedef struct ssl_ctx_st zoda_http2_tls_context;
 
 zoda_http2_session *zoda_http2_session_new(
     void *context, zoda_http2_dispatch_fn dispatch, size_t max_concurrent_streams,
@@ -37,9 +38,12 @@ int zoda_http2_session_feed(zoda_http2_session *session, const uint8_t *data,
                             size_t len, size_t *consumed);
 ptrdiff_t zoda_http2_session_next_output(zoda_http2_session *session,
                                          const uint8_t **data);
-int zoda_http2_serve_tls(int socket_fd, const char *certificate_file,
-                        const char *private_key_file, void *context,
-                        zoda_http2_dispatch_fn dispatch,
+zoda_http2_tls_context *zoda_http2_tls_context_new(
+    const char *certificate_file, const char *private_key_file);
+void zoda_http2_tls_context_del(zoda_http2_tls_context *context);
+int zoda_http2_serve_tls(zoda_http2_tls_context *tls_context, int socket_fd,
+                         void *context,
+                         zoda_http2_dispatch_fn dispatch,
                         size_t max_concurrent_streams, size_t max_headers,
                          size_t max_header_bytes, size_t max_body_bytes,
                          size_t max_connection_body_bytes,

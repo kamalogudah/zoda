@@ -35,27 +35,39 @@ static int flush_nghttp2(zoda_http2_session *session, SSL *ssl) {
   }
 }
 
-int zoda_http2_serve_tls(int socket_fd, const char *certificate_file,
-                        const char *private_key_file, void *context,
+zoda_http2_tls_context *zoda_http2_tls_context_new(
+    const char *certificate_file, const char *private_key_file) {
+  SSL_CTX *tls_context = SSL_CTX_new(TLS_server_method());
+  if (!tls_context) goto fail;
+  if (SSL_CTX_set_min_proto_version(tls_context, TLS1_2_VERSION) != 1) goto fail;
+  SSL_CTX_set_options(tls_context, SSL_OP_NO_COMPRESSION);
+  SSL_CTX_set_alpn_select_cb(tls_context, select_h2_alpn, NULL);
+  if (SSL_CTX_use_certificate_chain_file(tls_context, certificate_file) != 1 ||
+      SSL_CTX_use_PrivateKey_file(tls_context, private_key_file, SSL_FILETYPE_PEM) != 1 ||
+      SSL_CTX_check_private_key(tls_context) != 1)
+    goto fail;
+  return (zoda_http2_tls_context *)tls_context;
+fail:
+  if (tls_context) SSL_CTX_free(tls_context);
+  ERR_clear_error();
+  return NULL;
+}
+
+void zoda_http2_tls_context_del(zoda_http2_tls_context *context) {
+  if (context) SSL_CTX_free((SSL_CTX *)context);
+}
+
+int zoda_http2_serve_tls(zoda_http2_tls_context *shared_tls_context,
+                        int socket_fd, void *context,
                         zoda_http2_dispatch_fn dispatch,
                          size_t max_concurrent_streams, size_t max_headers,
                          size_t max_header_bytes, size_t max_body_bytes,
                          size_t max_connection_body_bytes,
                          uint64_t reset_burst, uint64_t reset_rate) {
   int result = -1;
-  SSL_CTX *tls_context = NULL;
+  SSL_CTX *tls_context = (SSL_CTX *)shared_tls_context;
   SSL *tls = NULL;
   zoda_http2_session *session = NULL;
-
-  tls_context = SSL_CTX_new(TLS_server_method());
-  if (!tls_context) goto done;
-  if (SSL_CTX_set_min_proto_version(tls_context, TLS1_2_VERSION) != 1) goto done;
-  SSL_CTX_set_options(tls_context, SSL_OP_NO_COMPRESSION);
-  SSL_CTX_set_alpn_select_cb(tls_context, select_h2_alpn, NULL);
-  if (SSL_CTX_use_certificate_chain_file(tls_context, certificate_file) != 1 ||
-      SSL_CTX_use_PrivateKey_file(tls_context, private_key_file, SSL_FILETYPE_PEM) != 1 ||
-      SSL_CTX_check_private_key(tls_context) != 1)
-    goto done;
 
   tls = SSL_new(tls_context);
   if (!tls || SSL_set_fd(tls, socket_fd) != 1 || SSL_accept(tls) != 1) goto done;
@@ -96,7 +108,6 @@ done:
     (void)SSL_shutdown(tls);
     SSL_free(tls);
   }
-  if (tls_context) SSL_CTX_free(tls_context);
   ERR_clear_error();
   return result;
 }

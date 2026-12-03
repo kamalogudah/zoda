@@ -129,12 +129,32 @@ pub fn build(b: *std.Build) void {
         });
         const probe_exe = b.addExecutable(.{ .name = "zoda-http2-probe", .root_module = probe_module });
         b.installArtifact(probe_exe);
+        const install_probe = b.addInstallArtifact(probe_exe, .{});
         const build_probe_step = b.step("build-http2-probe", "Compile the one-connection HTTP/2 probe server");
-        build_probe_step.dependOn(&probe_exe.step);
+        build_probe_step.dependOn(&install_probe.step);
         const probe_run = b.addRunArtifact(probe_exe);
         probe_run.addPassthruArgs();
         const probe_step = b.step("http2-probe", "Run a one-connection experimental HTTP/2 server (h2c or TLS/h2)");
         probe_step.dependOn(&probe_run.step);
+
+        const server_module = b.createModule(.{
+            .root_source_file = b.path("examples/http2_server.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zoda", .module = mod },
+                .{ .name = "zoda-http2", .module = http2_mod },
+            },
+        });
+        const server_exe = b.addExecutable(.{ .name = "zoda-http2-server", .root_module = server_module });
+        b.installArtifact(server_exe);
+        const install_server = b.addInstallArtifact(server_exe, .{});
+        const build_server_step = b.step("build-http2-server", "Build the bounded production HTTP/2 TLS listener");
+        build_server_step.dependOn(&install_server.step);
+        const server_run = b.addRunArtifact(server_exe);
+        server_run.addPassthruArgs();
+        const server_step = b.step("http2-server", "Run the bounded production HTTP/2 TLS listener");
+        server_step.dependOn(&server_run.step);
     }
 
     // Here we define an executable. An executable needs to have a root module

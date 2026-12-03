@@ -374,12 +374,16 @@ three explicitly.
 
 HTTP/2 is available as an experimental, opt-in nghttp2 module; it is not part
 of the default build or stable API. Build with `-Dhttp2=true` and use the
-separate `zoda-http2` module. The current probe is a one-connection server for
-local h2c tests or TLS with ALPN `h2`; it is not a bounded multi-connection
-runtime. Responses are buffered only (`BodyStream` maps to 501). The adapter
-bounds concurrent streams, per-stream headers and bodies, aggregate buffered
-request bodies, and rapid resets. Dispatch callbacks execute synchronously per
-connection. See [HTTP/2 support notes](http2_support.md). Automatic
+separate `zoda-http2` module. `http2_transport.serveTls` is the bounded,
+multi-connection production listener. It validates certificate/key before
+acceptance, negotiates ALPN `h2` only, applies socket I/O timeouts, and drains
+then shuts down active connections on listener stop. HTTP/1 fallback and
+shared-port ALPN routing are not provided; use separate TLS listeners. The
+one-connection probe remains for local/trusted-hop h2c tests. Responses are
+buffered only (`BodyStream` maps to 501). The adapter bounds concurrent streams,
+per-stream headers and bodies, aggregate buffered request bodies, and rapid
+resets. Dispatch callbacks execute synchronously per connection. See
+[HTTP/2 support notes](http2_support.md) and [ADR-0005](adr_0005_http2_deployment.md). Automatic
 405/`Allow`, named captures, and a route DSL are unsupported.
 Native TLS is supported on `x86_64-linux-gnu` through OpenSSL 3.5.10. Set
 `server.Config.tls` to certificate-chain and private-key PEM file paths;
@@ -400,9 +404,9 @@ try zoda.server.serve(App, allocator, io, &listener, &app, .{
 ```
 
 For other targets or externally managed TLS, terminate HTTPS at a reverse
-proxy and forward HTTP/1.1. The experimental HTTP/2 TLS probe negotiates only
-`h2` and requires its own listener or explicit ALPN routing at a proxy; h2c is
-for local testing and is not a browser substitute. HEAD-to-GET matching is opt-in per route through
+proxy and explicitly select the configured origin protocol. h2c is limited to
+local or deliberately trusted cleartext hops and is not a browser substitute.
+HEAD-to-GET matching is opt-in per route through
 `Request.isGetOrHead()`; without it, an unmatched HEAD is a 404. Static index-file lookup is opt-in with
 `static.Config.index_file` (default `null`); directory URLs without an index
 fall through, and a slashless directory URL redirects to its trailing-slash
