@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
     // between Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. Here we do not
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
+    const mcp_dep = b.dependency("mcp", .{ .target = target, .optimize = optimize });
     const enable_http2 = b.option(bool, "http2", "Build the experimental nghttp2 adapter and tests") orelse false;
     const openssl_dep = b.dependency("openssl", .{});
     const openssl_source = openssl_dep.path("openssl-3.5.10");
@@ -204,6 +205,20 @@ pub fn build(b: *std.Build) void {
     // step). By default the install prefix is `zig-out/` but can be overridden
     // by passing `--prefix` or `-p`.
     b.installArtifact(exe);
+
+    const mcp_module = b.createModule(.{
+        .root_source_file = b.path("tools/zoda_mcp.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "mcp", .module = mcp_dep.module("mcp") }},
+    });
+    const mcp_exe = b.addExecutable(.{ .name = "zoda-mcp", .root_module = mcp_module });
+    b.installArtifact(mcp_exe);
+    const mcp_step = b.step("mcp", "Build the Zoda MCP server");
+    mcp_step.dependOn(&b.addInstallArtifact(mcp_exe, .{}).step);
+    const run_mcp_step = b.step("run-mcp", "Run the Zoda MCP server over stdio");
+    const mcp_run = b.addRunArtifact(mcp_exe);
+    run_mcp_step.dependOn(&mcp_run.step);
 
     // This creates a top level step. Top level steps have a name and can be
     // invoked by name when running `zig build` (e.g. `zig build run`).

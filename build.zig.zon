@@ -70,6 +70,10 @@
         //    // actually used.
         //    .lazy = false,
         //},
+        .mcp = .{
+            .url = "https://github.com/muhammad-fiaz/mcp.zig/archive/refs/tags/0.0.9.tar.gz",
+            .hash = "mcp-0.0.9-cIUFg9C4CgAnBecjNRDmGNL-MLOaqDCunMNZB-RpP7DA",
+        },
     },
     // Specifies the set of files and directories that are included in this package.
     // Only files and directories listed here are included in the `hash` that
@@ -83,6 +87,7 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "tools",
         // For example...
         //"LICENSE",
         //"README.md",

@@ -107,6 +107,29 @@ machine and checks failed-build recovery). The watcher supports Linux only. You 
 directly with `./zig-out/bin/zoda serve [port] [docroot]`; with a
 `docroot`, it also serves [static files](#static-files) from that directory.
 
+## MCP server
+
+Zoda includes a read-only MCP server implemented with
+[`mcp.zig`](https://muhammad-fiaz.github.io/mcp.zig/guide/getting-started.html).
+It exposes a project overview tool and the `zoda://overview` resource. Build
+and run it from a Zoda checkout:
+
+```sh
+zig build mcp
+```
+
+To connect an MCP client, use the built executable as a stdio server:
+
+```json
+{
+  "mcpServers": {
+    "zoda": {
+      "command": "/absolute/path/to/zoda/zig-out/bin/zoda-mcp"
+    }
+  }
+}
+```
+
 ## Using Zoda in your project
 
 Add the dependency, pinned to the release tag that matches your Zig version
