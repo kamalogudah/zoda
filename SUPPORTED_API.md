@@ -35,7 +35,12 @@ runs inside `zig build test`.
 - `zoda.router.Request`: consuming literal, borrowed segment, and integer
   matchers; `mark`/`restore` cursor checkpoints; explicit method checks.
   `isGet()` matches GET only; `isGetOrHead()` is an explicit per-route HEAD
-  fallback and leaves `method == .head` visible to the handler.
+  fallback and leaves `method == .head` visible to the handler. Terminal verb
+  matchers `get`, `post`, `put`, `patch`, `delete`, `head`, and `options`
+  record a method mismatch at the final segment in the allocation-free
+  `allowed` set. `restore` preserves that set because it describes the path.
+  The opt-in `zoda.NotAllowed` route wrapper turns a non-empty set into
+  `405` plus a canonical `Allow`; without it, dispatch still returns 404.
 - `zoda.request.parseOriginForm`: strict origin-form parsing into a caller-owned
   `RequestArena`. Path segments are decoded once; repeated and trailing slashes
   remain distinct. Query pairs retain order and duplicates, with `+` decoded
@@ -66,8 +71,16 @@ runs inside `zig build test`.
 - `zoda.app.App(Plugins)`: typed context, explicit plugin access, request
   state lifecycle, `composeRoute` wrappers, ordered middleware, default 404,
   and owned `Response` return from `dispatch`.
-- Buffered text, JSON, and embedded HTML template responses; JSON and
-  configured not-found plugins; host-authorization, default-header, timing, and static-file
+- `zoda.NotAllowed` (`zoda.plugins.not_allowed`) is an opt-in route wrapper.
+  Pass the route through `App.composeRoute`; when the route leaves the response
+  unhandled and terminal verb matchers recorded at least one accepted method,
+  it writes `405` with `Allow` in canonical order and a generated plain-text
+  body (configurable with `.body`). Register `not_found` before `not_allowed`
+  to prefer 405 over the configured 404. A `status_handler` for 405 may replace
+  the generated body. Without the wrapper, dispatch still returns 404.
+- Buffered text, JSON, and embedded HTML template responses; JSON,
+  configured not-found, and opt-in automatic-405 plugins;
+  host-authorization, default-header, timing, and static-file
   middleware; signed cookie sessions, session-bound CSRF helpers, and one-time flash messages; bounded
   cleartext HTTP/1.0 and HTTP/1.1 socket service.
 - `Response.redirectPath(status, path)` sets an explicit 302, 303, 307, or 308
@@ -117,8 +130,9 @@ runs inside `zig build test`.
 - `zoda.plugins.status_handler` and `zoda.plugins.error_handler` are opt-in
   middleware. `status_handler.middleware(App, &config)` validates distinct
   400–599 statuses and, after downstream succeeds, runs the matching handler
-  only when the body is empty or `Response.generated` (the default 404 or the
-  recovery 500). Route-written bodies win; headers are kept; errors propagate.
+  only when the body is empty or `Response.generated` (the default 404, the
+  `NotAllowed` 405, or the recovery 500). Route-written bodies win; headers are
+  kept; errors propagate.
   `error_handler.middleware(App, &config)` clears the partial response, runs
   the optional handler with the error, and otherwise writes a generated 500.
   `OutOfMemory`, `Canceled`, and transport I/O errors propagate unless
@@ -398,7 +412,9 @@ thread-safe. Certificate rotation requires a listener restart. See
 [HTTP/2 support contract](http2_support.md) and
 [ADR-0005](adr_0005_http2_deployment.md). Production support is gated on the
 real-client TLS integration suite in both Debug and ReleaseSafe.
-Automatic 405/`Allow`, named captures, and a route DSL are unsupported.
+Named captures and a route DSL are unsupported; automatic 405/`Allow` is
+available only through the opt-in `zoda.NotAllowed` route wrapper and terminal
+verb matchers described above.
 
 Native TLS is supported on `x86_64-linux-gnu` through OpenSSL 3.5.10. Set
 `server.Config.tls` to certificate-chain and private-key PEM file paths;
@@ -422,7 +438,8 @@ For other targets or externally managed TLS, terminate HTTPS at a reverse
 proxy and explicitly select the configured origin protocol. h2c is limited to
 local or deliberately trusted cleartext hops and is not a browser substitute.
 HEAD-to-GET matching is opt-in per route through
-`Request.isGetOrHead()`; without it, an unmatched HEAD is a 404. Static index-file lookup is opt-in with
+`Request.isGetOrHead()` or `Request.head()`; without it, an unmatched HEAD is a
+404 (or an opt-in 405 when `NotAllowed` recorded another verb). Static index-file lookup is opt-in with
 `static.Config.index_file` (default `null`); directory URLs without an index
 fall through, and a slashless directory URL redirects to its trailing-slash
 form when index lookup or listing is configured. Directory listings are

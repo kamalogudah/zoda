@@ -64,9 +64,12 @@ corresponding ideas in the [Roda catalog](https://roda.jeremyevans.net/rdoc/clas
 Start with a small public catalog rather than all of Roda's modules. Several
 Roda entries are Ruby-specific (`erb_h`, `sinatra_helpers`, class/module
 matchers) or overlap Zoda's existing router and template design. Automatic
-405/`Allow` (`not_allowed`), HEAD-to-GET fallback (`head`), streaming, and
-runtime template loading need core or transport decisions recorded in
-`SUPPORTED_API.md`; do not promise them as simple plugins.
+405/`Allow` is available as the opt-in `zoda.NotAllowed` wrapper (see
+[PLUGINS.md](PLUGINS.md#automatic-405-and-allow)). HEAD-to-GET fallback
+(`head`) is `Request.isGetOrHead()`, `Request.head()`, and the transport's
+HEAD handling. Streaming and runtime template loading have core or transport
+contracts recorded in `SUPPORTED_API.md`; do not promise them as simple
+plugins.
 
 ### Inertia.js adapter ([#68](https://github.com/kamalogudah/zoda/issues/68))
 
@@ -211,4 +214,5 @@ independent of new transport capabilities.
 - Invalid headers and malformed credentials/hosts fail predictably; response
   limits and ownership rules remain enforced.
 - The README catalog clearly distinguishes available features from proposed
-  ones. No entry claims automatic 405 handling, streaming, or TLS support.
+  ones. Opt-in plugins such as `NotAllowed` must be documented with their
+  registration and fallback ordering.

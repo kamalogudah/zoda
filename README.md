@@ -356,7 +356,8 @@ comparisons they make; there is no unconditional O(depth) bound.
 | `req.isRoot()` | True when no segments remain. |
 | `req.isGet()` / `req.method == .post` | Method checks. `isGet()` matches only GET. |
 | `req.isGetOrHead()` | Explicitly let this route match GET and HEAD; `req.method` remains `.head` for HEAD. |
-| `req.mark()` / `req.restore(saved)` | Saves and rewinds the cursor to try another alternative. |
+| `req.get()` / `post()` / `put()` / `patch()` / `delete()` / `head()` / `options()` | Terminal verb matchers. On a method mismatch at the final segment they record the accepted verb in `req.allowed` for the opt-in `not_allowed` plugin. |
+| `req.mark()` / `req.restore(saved)` | Saves and rewinds the cursor to try another alternative. `allowed` candidates are preserved. |
 
 For a dynamic segment, bind the returned slice locally, as the `/users/:id`
 route above does. It borrows request storage and is valid only while that
@@ -379,8 +380,10 @@ Rules to follow:
 - Try alternatives before you write a response or cause side effects.
   `restore` rewinds only the routing cursor.
 - If the route leaves the response unhandled, dispatch returns
-  `404 Not Found`. Automatic 405/`Allow` is unsupported. HEAD does not match
-  GET routes unless they use `req.isGetOrHead()` explicitly; handlers can
+  `404 Not Found`. Automatic 405/`Allow` is opt-in: register
+  `not_allowed: zoda.NotAllowed` and use the terminal verb matchers. Without
+  it, recorded candidates change nothing. HEAD does not match GET routes
+  unless they use `req.isGetOrHead()` or `req.head()` explicitly; handlers can
   inspect `req.method == .head` to avoid side effects. The transport sends no
   body for HEAD while retaining the GET representation's headers and length.
 - `/users` and `/users/` are different routes. Path segments are
@@ -547,6 +550,7 @@ Built-in plugins:
 | `zoda.Json` | Rendering typed values as JSON responses |
 | `zoda.JsonParser` | Parsing bounded request JSON into a caller-selected type |
 | `zoda.NotFound` | A configured text fallback for route misses |
+| `zoda.NotAllowed` | Opt-in automatic 405 with a canonical `Allow` header |
 | `zoda.BearerToken` | Parsing and validating `Authorization: Bearer` credentials |
 | `zoda.Sessions` | Signed (not encrypted) client-side cookie sessions with explicit saves; keys must come from runtime secret config, see PLUGINS.md "Session keys" |
 | `zoda.plugins.csrf` | Session-bound CSRF tokens |
@@ -668,8 +672,9 @@ defer app.deinit();
   propagate through the wrappers to middleware and `dispatch`.
 - A route passed to `route_fn` without `composeRoute` runs no wrappers.
 
-The built-in `NotFound` plugin is a route wrapper; see
-[Not-found fallback](PLUGINS.md#not-found-fallback).
+The built-in `NotFound` and `NotAllowed` plugins are route wrappers; see
+[Not-found fallback](PLUGINS.md#not-found-fallback) and
+[Automatic 405 and Allow](PLUGINS.md#automatic-405-and-allow).
 
 
 ### Protected routes

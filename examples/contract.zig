@@ -1171,3 +1171,38 @@ test "PLUGINS Inertia.js precognition example" {
     try std.testing.expectEqual(@as(u16, 201), submitted.status_code);
     try std.testing.expect((try submitted.getHeaderOne("Precognition")) == null);
 }
+
+// PLUGINS.md "Automatic 405 and Allow": terminal verb matchers record accepted
+// methods, and the opt-in wrapper turns a method miss into 405 + Allow.
+const NotAllowedPlugins = struct {
+    not_found: zoda.NotFound = .{ .body = "Not Found" },
+    not_allowed: zoda.NotAllowed = .{},
+};
+const NotAllowedApp = zoda.app.App(NotAllowedPlugins);
+
+fn notAllowedRoute(_: *NotAllowedApp.Context, req: *zoda.router.Request, res: *zoda.response.Response) !void {
+    if (req.onLiteral("users")) {
+        if (req.onSegment()) |_| {
+            if (req.get()) return res.text(200, "user");
+            if (req.delete()) return res.text(204, "");
+        }
+        return;
+    }
+}
+
+test "PLUGINS automatic 405 example" {
+    var app = try NotAllowedApp.init(std.testing.allocator, .{
+        .response_allocator = std.testing.allocator,
+        .plugins = .{},
+        .route_fn = NotAllowedApp.composeRoute(notAllowedRoute),
+    });
+    defer app.deinit();
+
+    var arena = try zoda.request.parseOriginForm(std.testing.allocator, .default, "/users/42");
+    defer arena.deinit();
+    var req = arena.requestView(.post);
+    var res = try app.dispatch(&req);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(u16, 405), res.status_code);
+    try std.testing.expectEqualStrings("GET, DELETE", (try res.getHeaderOne("Allow")).?);
+}

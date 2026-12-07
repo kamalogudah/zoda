@@ -151,6 +151,9 @@ measurement.
 
 | Date | Commit | Change | Target | Command | Req/s | Avg latency | Socket errors | Environment |
 |---|---|---|---|---|---|---|---|---|
+| 2026-12-07 | working tree | Opt-in `NotAllowed` 405 wrapper and terminal verb matchers (not in todo app; request path unchanged). Throughput is much lower than the 2026-12-02 rows; machine load differed, so this row is not an A/B regression | todo `/api/todos` | `wrk -t8 -c128 -d10s` | 32,994 | 4.23 ms | read 59 | F |
+| 2026-12-07 | working tree | Opt-in `NotAllowed` 405 wrapper and terminal verb matchers (not in todo app; request path unchanged). Throughput is much lower than the 2026-12-02 rows; machine load differed, so this row is not an A/B regression | todo `/` | `wrk -t8 -c128 -d10s` | 25,329 | 5.11 ms | read 16 | F |
+| 2026-12-07 | working tree | Opt-in `NotAllowed` 405 wrapper and terminal verb matchers (not in todo app; request path unchanged). Throughput is much lower than the 2026-12-02 rows; machine load differed, so this row is not an A/B regression | todo `/api/todos` | `wrk -t8 -c400 -d10s` | 22,116 | 3.58 ms | read 81,771 | F |
 | 2026-12-02 | working tree | Explicit `Request.isGetOrHead()` helper (opt-in; default GET route unchanged) | todo `/api/todos` | `wrk -t8 -c128 -d10s` | 80,586 | 1.61 ms | read 182 | E |
 | 2026-12-02 | working tree | Explicit `Request.isGetOrHead()` helper (opt-in; default GET route unchanged) | todo `/` | `wrk -t8 -c128 -d10s` | 58,398 | 2.08 ms | read 56 | E |
 | 2026-12-02 | working tree | Explicit `Request.isGetOrHead()` helper (opt-in; default GET route unchanged) | todo `/api/todos` | `wrk -t8 -c400 -d10s` | 54,679 | 1.54 ms | read 161,101 | E |
@@ -231,3 +234,8 @@ measurement.
   7.0.0-38-generic, Zig 0.17.1, ReleaseFast, loopback, wrk 4.2.0; wrk and
   server shared cores, no affinity pinning. System load average was 21.17 at
   capture, so compare only cautiously with other environments and runs.
+- **F:** as E, captured 2026-12-07 on the same 8-thread laptop. Build and
+  server were started together with `zig build -Doptimize=ReleaseFast run-todo`
+  (cold build took about 103 s before the first response); wrk and server again
+  shared cores without pinning. Machine load differed from E, so compare only
+  within this run.

@@ -7,6 +7,13 @@ All notable changes to Zoda are recorded here. The format follows
 
 ### Added
 
+- `router.Request` terminal verb matchers (`get`, `post`, `put`, `patch`,
+  `delete`, `head`, `options`) record accepted methods in the allocation-free
+  `Request.allowed` set at the final path segment. The opt-in `zoda.NotAllowed`
+  route wrapper turns a recorded mismatch into `405 Method Not Allowed` with a
+  canonical `Allow` header; `not_found` can be placed outside it, and
+  `status_handler` can style the generated 405. Unknown paths and apps without
+  the wrapper keep their existing 404 behavior (#111).
 - `template.Template.load` reads bounded runtime templates beneath a caller-owned
   directory using the static-file `openat2` confinement policy. It validates
   interpolation contexts while loading, returns positioned parse errors, owns

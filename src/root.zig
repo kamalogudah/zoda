@@ -64,6 +64,8 @@ pub const plugins = struct {
     pub const json_parser = @import("plugins/json_parser.zig");
     /// Configured route-miss fallback (ADR-0001 §3.3).
     pub const not_found = @import("plugins/not_found.zig");
+    /// Opt-in automatic 405 with a canonical Allow header (ADR-0002 §4.1).
+    pub const not_allowed = @import("plugins/not_allowed.zig");
     /// Authenticated cookie sessions with explicit persistence.
     pub const sessions = @import("plugins/sessions.zig");
     /// Session-bound synchronizer token helpers.
@@ -93,6 +95,7 @@ pub const JsonParser = plugins.json_parser.JsonParser;
 
 /// Re-export the not-found wrapper instance type for convenience.
 pub const NotFound = plugins.not_found.NotFound;
+pub const NotAllowed = plugins.not_allowed.NotAllowed;
 pub const Sessions = plugins.sessions.Sessions;
 pub const Flash = plugins.flash.Flash;
 pub const BearerToken = plugins.bearer_token.BearerToken;
@@ -121,6 +124,7 @@ comptime {
     std.testing.refAllDecls(plugins.json);
     std.testing.refAllDecls(plugins.json_parser);
     std.testing.refAllDecls(plugins.not_found);
+    std.testing.refAllDecls(plugins.not_allowed);
     std.testing.refAllDecls(plugins.sessions);
     std.testing.refAllDecls(plugins.csrf);
     std.testing.refAllDecls(plugins.flash);

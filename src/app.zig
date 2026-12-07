@@ -2286,3 +2286,32 @@ test "response_limits raises the buffered response body cap" {
     defer res.deinit();
     try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), res.body.len);
 }
+
+test "recorded method candidates do not change dispatch without the plugin" {
+    const Plugins = struct {};
+    const Demo = App(Plugins);
+    const route = struct {
+        fn run(_: *Demo.Context, req: *router.Request, res: *response.Response) !void {
+            if (req.onLiteral("users") and req.isRoot()) {
+                if (req.get()) return res.text(200, "user");
+                return;
+            }
+        }
+    }.run;
+
+    const app = Demo{
+        .response_allocator = std.testing.allocator,
+        .config = .{},
+        .plugins = .{},
+        .route_fn = route,
+    };
+
+    var arena = try request.parseOriginForm(std.testing.allocator, .default, "/users");
+    defer arena.deinit();
+    var req = arena.requestView(.post);
+    var res = try app.dispatch(&req);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 1), req.allowed.count());
+    try std.testing.expectEqual(@as(u16, 404), res.status_code);
+    try std.testing.expectEqualStrings("Not Found", res.body);
+}

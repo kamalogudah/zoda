@@ -21,15 +21,18 @@
 //!   use `return child(ctx, req, res)`.
 //! - Matching never returns from the caller: a matcher that succeeds only
 //!   consumes segments, and the handler decides whether (and how) to return.
-//! - Unsupported methods are unhandled and initially become 404; automatic
-//!   405/Allow is unsupported. HEAD-to-GET matching is opt-in per route via
-//!   `isGetOrHead`; `method` remains `.head` during dispatch.
+//! - Unsupported methods are unhandled and initially become 404. Opt-in
+//!   automatic 405/Allow uses the terminal verb matchers (`get`, `post`, ...),
+//!   which record candidate methods in `allowed`; see
+//!   `plugins/not_allowed.zig`. HEAD-to-GET matching remains opt-in per route
+//!   via `isGetOrHead`; `method` remains `.head` during dispatch.
 //! - Match cost depends on attempted siblings and string comparisons; there is
 //!   no unconditional O(depth) guarantee.
 const std = @import("std");
 
-/// HTTP request methods. `isGetOrHead` is an explicit opt-in route matcher;
-/// automatic 405/Allow is unsupported.
+/// HTTP request methods. `isGetOrHead` is an explicit opt-in route matcher.
+/// Automatic 405/Allow is opt-in through the terminal verb matchers and the
+/// `not_allowed` plugin.
 pub const Method = enum {
     get,
     post,
@@ -42,6 +45,41 @@ pub const Method = enum {
     connect,
     query,
 };
+
+/// An allocation-free set of methods that matched the final path under a
+/// different verb. Populated by the terminal verb matchers and read by the
+/// opt-in `not_allowed` plugin; the router itself never emits 405.
+pub const MethodSet = std.EnumSet(Method);
+
+/// Canonical `Allow` header order. Only methods with a terminal matcher can be
+/// recorded, but the list is complete so a future matcher needs no wire change.
+pub const allow_order = [_]Method{
+    .get,
+    .head,
+    .post,
+    .put,
+    .patch,
+    .delete,
+    .options,
+    .trace,
+    .connect,
+};
+
+/// Uppercase wire name for `method`.
+pub fn methodName(method: Method) []const u8 {
+    return switch (method) {
+        .get => "GET",
+        .post => "POST",
+        .put => "PUT",
+        .delete => "DELETE",
+        .patch => "PATCH",
+        .head => "HEAD",
+        .options => "OPTIONS",
+        .trace => "TRACE",
+        .connect => "CONNECT",
+        .query => "QUERY",
+    };
+}
 
 /// An ordered query pair. The Phase 0.5 request parser (`src/request.zig`)
 /// populates an arena-owned slice of these from an origin-form target; order
@@ -109,6 +147,10 @@ pub const Request = struct {
     /// The streaming sink's `context` (see `transport.BodyStreamHook`), set
     /// only when `body_streamed`.
     body_sink: ?*anyopaque = null,
+    /// Methods that matched the final path under a different verb, recorded
+    /// allocation-free by the terminal verb matchers. `restore` deliberately
+    /// leaves this set untouched: it describes the path, not a failed branch.
+    allowed: MethodSet = .empty,
 
     /// Same-request checkpoint: returns the current cursor position. A saved
     /// checkpoint is meaningful only for the request it came from; it must not
@@ -119,9 +161,61 @@ pub const Request = struct {
 
     /// Restores routing state (`cursor`) only. It never rewinds response
     /// writes or plugin side effects; alternatives must be attempted before
-    /// any output is produced.
+    /// any output is produced. Recorded `allowed` methods are intentionally
+    /// preserved: they describe the path, not the branch that was tried.
     pub fn restore(self: *Request, saved: usize) void {
         self.cursor = saved;
+    }
+
+    /// Terminal verb matcher. Returns `true` only when no path segments remain
+    /// and the request method is exactly `method`. When the path is terminal
+    /// but the method differs, records `method` in `allowed` for the opt-in
+    /// `not_allowed` plugin; it never consumes a segment or changes the cursor.
+    fn terminalMethod(self: *Request, method: Method) bool {
+        if (!self.isRoot()) return false;
+        if (self.method != method) {
+            self.allowed.insert(method);
+            return false;
+        }
+        return true;
+    }
+
+    /// Terminal `GET` matcher. Strictly GET: HEAD is never implied, so HEAD
+    /// remains an explicit choice (`head` or `isGetOrHead`). A terminal path
+    /// reached under another method records GET in `allowed`.
+    pub fn get(self: *Request) bool {
+        return self.terminalMethod(.get);
+    }
+
+    /// Terminal `POST` matcher; see `get`.
+    pub fn post(self: *Request) bool {
+        return self.terminalMethod(.post);
+    }
+
+    /// Terminal `PUT` matcher; see `get`.
+    pub fn put(self: *Request) bool {
+        return self.terminalMethod(.put);
+    }
+
+    /// Terminal `PATCH` matcher; see `get`.
+    pub fn patch(self: *Request) bool {
+        return self.terminalMethod(.patch);
+    }
+
+    /// Terminal `DELETE` matcher; see `get`.
+    pub fn delete(self: *Request) bool {
+        return self.terminalMethod(.delete);
+    }
+
+    /// Terminal `HEAD` matcher; see `get`.
+    pub fn head(self: *Request) bool {
+        return self.terminalMethod(.head);
+    }
+
+    /// Terminal `OPTIONS` matcher; see `get`. Automatic OPTIONS is never
+    /// added to `Allow`; use this matcher to advertise it.
+    pub fn options(self: *Request) bool {
+        return self.terminalMethod(.options);
     }
 
     /// Returns `true` when no path segments remain. Method-only: it never
@@ -303,6 +397,97 @@ test "isGetOrHead explicitly opts HEAD into GET route matching" {
 
     var post = req(.post, &.{"users"});
     try std.testing.expect(!post.isGetOrHead());
+}
+
+test "terminal verb matchers record allowed methods without consuming" {
+    // A mismatched terminal method records its candidate and fails.
+    var post_to_get = req(.post, &.{});
+    try std.testing.expect(!post_to_get.get());
+    try std.testing.expect(post_to_get.allowed.contains(.get));
+    try std.testing.expectEqual(@as(usize, 1), post_to_get.allowed.count());
+    try std.testing.expectEqual(@as(usize, 0), post_to_get.cursor);
+
+    // A matching terminal method succeeds without recording anything.
+    var get_root = req(.get, &.{});
+    try std.testing.expect(get_root.get());
+    try std.testing.expectEqual(@as(usize, 0), get_root.allowed.count());
+
+    // A non-terminal path never records a candidate.
+    var deep = req(.get, &.{"users"});
+    try std.testing.expect(!deep.post());
+    try std.testing.expectEqual(@as(usize, 0), deep.allowed.count());
+    try std.testing.expectEqual(@as(usize, 0), deep.cursor);
+}
+
+test "terminal verbs cover the documented matchers and preserve GET/HEAD choice" {
+    inline for (.{ .get, .post, .put, .patch, .delete, .head, .options }) |method| {
+        var matching = req(method, &.{});
+        const matched = switch (method) {
+            .get => matching.get(),
+            .post => matching.post(),
+            .put => matching.put(),
+            .patch => matching.patch(),
+            .delete => matching.delete(),
+            .head => matching.head(),
+            .options => matching.options(),
+            else => unreachable,
+        };
+        try std.testing.expect(matched);
+        try std.testing.expectEqual(@as(usize, 0), matching.allowed.count());
+    }
+
+    // GET is strict. A HEAD request records GET instead of matching it, and a
+    // GET request records HEAD instead of matching it.
+    var head_request = req(.head, &.{});
+    try std.testing.expect(!head_request.get());
+    try std.testing.expect(head_request.allowed.contains(.get));
+    try std.testing.expect(!head_request.allowed.contains(.head));
+
+    var get_request = req(.get, &.{});
+    try std.testing.expect(!get_request.head());
+    try std.testing.expect(get_request.allowed.contains(.head));
+}
+
+test "restore preserves recorded allowed methods across failed alternatives" {
+    var r = req(.post, &.{"users"});
+    const saved = r.mark();
+    try std.testing.expect(r.onLiteral("users"));
+    try std.testing.expect(r.isRoot());
+
+    // Record GET on this terminal path, then abandon the branch.
+    try std.testing.expect(!r.get());
+    try std.testing.expect(r.allowed.contains(.get));
+    r.restore(saved);
+    try std.testing.expectEqual(@as(usize, 0), r.cursor);
+    try std.testing.expect(r.allowed.contains(.get));
+
+    // A later alternative miss does not clear the path's candidates.
+    try std.testing.expect(!r.onLiteral("posts"));
+    try std.testing.expect(r.allowed.contains(.get));
+}
+
+test "canonical allow order and uppercase names" {
+    const expected = [_]Method{
+        .get,
+        .head,
+        .post,
+        .put,
+        .patch,
+        .delete,
+        .options,
+        .trace,
+        .connect,
+    };
+    try std.testing.expectEqualSlices(Method, &expected, &allow_order);
+
+    const names = [_][]const u8{
+        "GET",    "HEAD",    "POST",  "PUT",     "PATCH",
+        "DELETE", "OPTIONS", "TRACE", "CONNECT",
+    };
+    for (expected, names) |method, name| {
+        try std.testing.expectEqualStrings(name, methodName(method));
+    }
+    try std.testing.expectEqualStrings("QUERY", methodName(.query));
 }
 
 test "isRoot checks that no segments remain" {

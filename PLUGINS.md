@@ -10,6 +10,7 @@ documented beside its code in `src/plugins/`, and its support status is in
 | --- | --- | --- | --- |
 | JSON responses | `json: zoda.Json = .{}` | Registered instance | [JSON responses](#json-responses) |
 | Not-found fallback | `not_found: zoda.NotFound` + `App.composeRoute` | Route wrapper | [Not-found fallback](#not-found-fallback) |
+| Automatic 405 | `not_allowed: zoda.NotAllowed` + `App.composeRoute` | Route wrapper | [Automatic 405 and Allow](#automatic-405-and-allow) |
 | Bearer tokens | `bearer: zoda.BearerToken` | Registered instance, optional route wrapper | [Bearer tokens](#bearer-tokens) |
 | Cookie sessions | `sessions: zoda.Sessions` | Registered instance with request state | [Cookie sessions](#cookie-sessions) |
 | CSRF helpers | `zoda.plugins.csrf` functions | Helpers over session state | [CSRF helpers](#csrf-helpers) |
@@ -73,6 +74,54 @@ defer app.deinit();
 `NotFound` must be passed through `App.composeRoute`; see
 [Route wrappers](README.md#route-wrappers) for wrapper order. The body is
 borrowed and copied into each response.
+
+## Automatic 405 and Allow
+
+`zoda.NotAllowed` is an opt-in route wrapper that answers
+`405 Method Not Allowed` when the path is known but the request method is not.
+Routes opt in by using terminal verb matchers instead of method-only checks:
+`req.get()`, `req.post()`, `req.put()`, `req.patch()`, `req.delete()`,
+`req.head()`, and `req.options()`. A matcher returns true only at the final
+segment under that exact verb; on a verb mismatch it records the accepted verb
+in `req.allowed` without allocating or moving the cursor.
+
+```zig
+const Plugins = struct {
+    not_found: zoda.NotFound = .{ .body = "Not Found" },
+    not_allowed: zoda.NotAllowed = .{},
+};
+const App = zoda.app.App(Plugins);
+
+fn route(_: *App.Context, req: *zoda.router.Request, res: *zoda.response.Response) !void {
+    if (req.onLiteral("users")) {
+        if (req.onSegment()) |_| {
+            if (req.get()) return res.text(200, "user");
+            if (req.delete()) return res.text(204, "");
+        }
+        return; // commit the branch; dispatch supplies the fallback
+    }
+}
+
+var app = try App.init(gpa, .{
+    .response_allocator = gpa,
+    .plugins = .{},
+    .route_fn = App.composeRoute(route),
+});
+```
+
+`POST /users/42` returns `405` with `Allow: GET, DELETE`; an unknown path still
+returns 404. Methods are listed in the canonical order GET, HEAD, POST, PUT,
+PATCH, DELETE, OPTIONS, TRACE, CONNECT. HEAD is not implied by GET and OPTIONS
+is never added automatically; use `req.head()` or `req.options()` on the route
+to advertise either. `restore` preserves recorded candidates because they
+describe the path, not a failed alternative.
+
+Register `not_found` before `not_allowed` in the plugin struct so the 405 is
+written before the not-found fallback claims the response; the reverse order
+keeps `NotFound`'s 404. The generated 405 body can be replaced by a
+`status_handler` configured for status 405, just like the default 404. Without
+`NotAllowed`, recorded candidates have no effect and dispatch keeps returning
+404.
 
 ## Bearer tokens
 
@@ -601,15 +650,17 @@ The [compiling contract example](examples/contract.zig) uses the same
 registration and checks each outcome below.
 
 - **Precedence.** For one request, from innermost to outermost:
-  1. The route (or a route wrapper such as `NotFound`) writes a response.
+  1. The route (or a route wrapper such as `NotFound` or `NotAllowed`) writes
+     a response.
   2. If the response is still unhandled, dispatch writes the default
      `404 Not Found` before middleware unwinds.
   3. If anything downstream fails, `error_handler` clears the partial response
      and writes its replacement.
   4. `status_handler` replaces a response whose status it selects, but only
-     when the body is empty or framework-generated. The default 404 and the
-     recovery 500 are generated; a body written by a route, `NotFound`, static
-     files, or middleware is not, so it wins. For example, `res.text(404, "")`
+     when the body is empty or framework-generated. The default 404, the
+     generated 405 from `NotAllowed`, and the recovery 500 are generated; a
+     body written by a route, `NotFound`, static files, or middleware is not,
+     so it wins. For example, `res.text(404, "")`
      is replaced and `res.text(404, "this report was removed")` is kept.
      `Response.generated` reports which case applies.
 - **Coverage.** Each entry covers only what runs after it: inner middleware,
