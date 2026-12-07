@@ -90,7 +90,26 @@ const CountingAllocator = struct {
 const Counters = struct {
     dispatches: std.atomic.Value(usize) = .init(0),
     blocked: std.atomic.Value(usize) = .init(0),
+    stream_bytes: std.atomic.Value(usize) = .init(0),
+    stream_closes: std.atomic.Value(usize) = .init(0),
+    stream_fails: std.atomic.Value(bool) = .init(false),
 };
+
+fn readTestStream(context: ?*anyopaque, buffer: []u8) anyerror!usize {
+    const counters: *Counters = @ptrCast(@alignCast(context.?));
+    const sent = counters.stream_bytes.load(.acquire);
+    if (counters.stream_fails.load(.acquire) and sent != 0) return error.TestStreamFailed;
+    if (sent >= 8 * 1024 * 1024) return 0;
+    const n = @min(buffer.len, 8 * 1024 * 1024 - sent);
+    @memset(buffer[0..n], 's');
+    _ = counters.stream_bytes.fetchAdd(n, .acq_rel);
+    return n;
+}
+
+fn closeTestStream(context: ?*anyopaque) void {
+    const counters: *Counters = @ptrCast(@alignCast(context.?));
+    _ = counters.stream_closes.fetchAdd(1, .acq_rel);
+}
 
 /// Application used by every scenario. Routes:
 /// `GET|HEAD /` → "ok"; `POST /echo` → request body; `GET /big` → a body of
@@ -124,6 +143,13 @@ const TestApp = struct {
             defer self.allocator.free(body);
             @memset(body, 'z');
             try res.text(200, body);
+        } else if ((req.isLiteral("stream") or req.isLiteral("stream-error")) and req.isGet()) {
+            try res.streamBody(200, "application/octet-stream", .{
+                .context = self.counters,
+                .length = 8 * 1024 * 1024,
+                .read = readTestStream,
+                .close = closeTestStream,
+            });
         } else if (req.isLiteral("block") and req.isGet()) {
             _ = self.counters.blocked.fetchAdd(1, .acq_rel);
             try Io.sleep(self.io, .fromSeconds(30), .awake);
@@ -602,7 +628,7 @@ test "limits reject oversized heads and bodies with bounded memory" {
         defer client.close();
         try client.send("POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n40000000\r\n");
         try client.send(&comptime @as([2048]u8, @splat('c')));
-        const reply = try client.readResponse(false);
+        var reply = try client.readResponse(false);
         defer reply.deinit();
         try testing.expectEqual(@as(u16, 413), reply.status);
         try client.expectClosed();
@@ -713,6 +739,85 @@ test "a reader that never drains cannot hold a connection past the write budget"
     try testing.expect(elapsedMs(h.io, started) < 1500);
     try h.expectBaseline();
     try h.stop();
+}
+
+test "streamed responses complete, time out, disconnect, and close their source once" {
+    // Success exercises many transport chunks and verifies byte-for-byte
+    // delivery plus source ownership cleanup.
+    {
+        var h: Harness = undefined;
+        try h.start(.{ .shutdown_grace_period = ms(25) }, 8 * 1024 * 1024);
+        defer h.deinit();
+        var client = try h.connect();
+        defer client.close();
+        try client.send("GET /stream HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        const reply = try client.readResponse(false);
+        defer reply.deinit();
+        try testing.expectEqual(@as(u16, 200), reply.status);
+        try testing.expectEqual(@as(usize, 8 * 1024 * 1024), reply.body.len);
+        try testing.expect(std.mem.allEqual(u8, reply.body, 's'));
+        try testing.expectEqual(@as(usize, 1), h.counters.stream_closes.load(.acquire));
+        try h.expectBaseline();
+        try h.stop();
+    }
+
+    // A non-reading peer applies real TCP backpressure. The server must leave
+    // the active set at the configured write deadline and drop the stream.
+    {
+        var h: Harness = undefined;
+        try h.start(.{ .shutdown_grace_period = ms(25), .write_timeout = ms(250) }, 8 * 1024 * 1024);
+        defer h.deinit();
+        var client = try h.connect();
+        defer client.close();
+        try client.send("GET /stream HTTP/1.1\r\nHost: t\r\n\r\n");
+        try h.waitActive(1);
+        const started = Io.Clock.Timestamp.now(h.io, .awake);
+        try h.waitActive(0);
+        try testing.expect(elapsedMs(h.io, started) < 2000);
+        try testing.expectEqual(@as(usize, 1), h.counters.stream_closes.load(.acquire));
+        try h.expectBaseline();
+        try h.stop();
+    }
+
+    // Source failure occurs only after a first body chunk. It cannot be
+    // replaced by a second HTTP status line, and deinit still closes once.
+    {
+        var h: Harness = undefined;
+        try h.start(.{ .shutdown_grace_period = ms(25) }, 8 * 1024 * 1024);
+        defer h.deinit();
+        var client = try h.connect();
+        defer client.close();
+        h.counters.stream_fails.store(true, .release);
+        try client.send("GET /stream-error HTTP/1.1\r\nHost: t\r\n\r\n");
+        if (client.readResponse(false)) |reply| {
+            reply.deinit();
+            return error.StreamErrorWasRetried;
+        } else |_| {}
+        try h.expectBaseline();
+        try testing.expectEqual(@as(usize, 1), h.counters.stream_closes.load(.acquire));
+        try testing.expectEqual(@as(usize, 1), h.counters.dispatches.load(.acquire));
+        try h.stop();
+    }
+
+    // Reset after the first stream read to exercise mid-body disconnect
+    // cleanup (the response head may already be in the TCP receive queue).
+    {
+        var h: Harness = undefined;
+        try h.start(.{ .shutdown_grace_period = ms(25) }, 8 * 1024 * 1024);
+        defer h.deinit();
+        var client = try h.connect();
+        try client.send("GET /stream HTTP/1.1\r\nHost: t\r\n\r\n");
+        try h.waitActive(1);
+        const started = Io.Clock.Timestamp.now(h.io, .awake);
+        while (h.counters.stream_bytes.load(.acquire) == 0) {
+            if (elapsedMs(h.io, started) > idle_timeout_ms) return error.StreamSourceNotRead;
+            try Io.sleep(h.io, .fromMilliseconds(2), .awake);
+        }
+        client.reset();
+        try h.expectBaseline();
+        try testing.expectEqual(@as(usize, 1), h.counters.stream_closes.load(.acquire));
+        try h.stop();
+    }
 }
 
 test "abrupt disconnects release resources and the server keeps serving" {
