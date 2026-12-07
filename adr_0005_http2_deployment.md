@@ -22,8 +22,9 @@ protocol.
 
 `serveTls` provides bounded concurrent admission, startup certificate and key
 validation, socket read/write timeouts (including the TLS handshake), and
-graceful-then-forced socket shutdown. The one-connection probe remains only a
-smoke-test tool. The production listener is h2-only, has no HTTP/1 fallback,
+GOAWAY-based graceful drain (up to a configured grace interval) followed by
+forced socket shutdown. The one-connection probe remains only a smoke-test
+tool. The production listener is h2-only, has no HTTP/1 fallback,
 and closes connections that fail TLS or do not negotiate `h2`. Certificate
 rotation requires listener restart.
 

@@ -106,7 +106,14 @@ extern "c" fn zoda_http2_serve_tls(
     frame_read_timeout_ns: u64,
     response_write_timeout_ns: u64,
     idle_timeout_ns: u64,
+    shutdown_flag: ?*c_int,
 ) c_int;
+
+extern "c" fn zoda_http2_test_client_connect(socket_fd: c_int) ?*anyopaque;
+extern "c" fn zoda_http2_test_client_write(client: *anyopaque, buffer: [*]const u8, length: usize) c_int;
+extern "c" fn zoda_http2_test_client_read(client: *anyopaque, buffer: [*]u8, length: usize) c_int;
+extern "c" fn zoda_http2_test_client_selected_h2(client: *anyopaque) c_int;
+extern "c" fn zoda_http2_test_client_destroy(client: *anyopaque) void;
 
 const BudgetFn = *const fn (?*anyopaque, c_uint, usize, c_int) callconv(.c) c_int;
 
@@ -206,7 +213,9 @@ pub const ServerConfig = struct {
     response_write_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(10), .clock = .awake },
     /// Maximum silence between inbound TLS application-data reads.
     idle_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(30), .clock = .awake },
-    /// Existing streams may run during grace; remaining sockets are force-closed.
+    /// Graceful shutdown sends GOAWAY and drains accepted streams. The runtime
+    /// waits up to this interval for workers to finish, then force-closes the
+    /// remaining sockets. It is not a hard bound on a synchronous handler.
     shutdown_grace_period: Io.Clock.Duration = .{ .raw = .fromSeconds(10), .clock = .awake },
     stats: ?*ServerStats = null,
 };
@@ -223,6 +232,9 @@ pub const ServerStats = struct {
 const H2Connection = struct {
     stream: net.Stream,
     next: ?*H2Connection = null,
+    /// Set by the runtime to request graceful shutdown (GOAWAY + drain). The
+    /// C serve loop polls it; written/read atomically across threads.
+    shutdown_flag: c_int = 0,
 };
 
 const H2Registry = struct {
@@ -246,6 +258,17 @@ const H2Registry = struct {
                 return;
             }
             cursor = &current.next;
+        }
+    }
+
+    /// Signals every registered connection to begin graceful shutdown. The C
+    /// serve loop responds by sending GOAWAY and draining accepted streams.
+    fn signalDrainAll(self: *H2Registry, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var cursor = self.first;
+        while (cursor) |connection| : (cursor = connection.next) {
+            @atomicStore(c_int, &connection.shutdown_flag, 1, .release);
         }
     }
 
@@ -273,12 +296,23 @@ fn reserveH2(stats: *ServerStats, limit: usize) bool {
     return false;
 }
 
+/// Stops admission (the caller has already left the accept loop), signals every
+/// active connection to GOAWAY and drain, waits *up to* `grace` for the active
+/// count to reach zero, then force-closes any remaining sockets and joins the
+/// worker group. A synchronous `App.dispatch` cannot be preempted; if one is
+/// still running when grace expires its socket is force-closed and the worker
+/// is joined once the handler returns (no hard handler cancellation).
 fn shutdownH2(group: *Io.Group, registry: *H2Registry, stats: *ServerStats, io: Io, grace: Io.Clock.Duration) void {
     if (stats.active.load(.acquire) != 0) {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
-        grace.sleep(io) catch {};
-        registry.shutdownAll(io);
+        registry.signalDrainAll(io);
+        const deadline = Io.Clock.Timestamp.now(io, .awake).addDuration(grace);
+        while (stats.active.load(.acquire) != 0) {
+            if (deadline.durationFromNow(io).raw.nanoseconds <= 0) break;
+            Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+        }
+        if (stats.active.load(.acquire) != 0) registry.shutdownAll(io);
     }
     group.cancel(io);
     std.debug.assert(stats.active.load(.acquire) == 0);
@@ -346,10 +380,14 @@ pub fn serveTls(
         budget: *ProcessBudget,
 
         fn run(task: *@This()) Io.Cancelable!void {
-            defer _ = task.stats.finished.fetchAdd(1, .monotonic);
-            defer _ = task.active.fetchSub(1, .acq_rel);
+            // Defers run in reverse order: unregister and close the socket,
+            // release budgets and counters, and only then free the connection
+            // and task. Destroying the task first would dangle every later
+            // `task.*` access (the admission counter lives behind task.active).
             defer task.allocator.destroy(task);
             defer task.allocator.destroy(task.stream);
+            defer _ = task.stats.finished.fetchAdd(1, .monotonic);
+            defer _ = task.active.fetchSub(1, .acq_rel);
             defer _ = ProcessBudget.callback(task.budget, 5, 1, 0);
             defer task.stream.stream.close(task.io);
             defer task.registry.remove(task.stream, task.io);
@@ -359,7 +397,7 @@ pub fn serveTls(
                 return;
             };
             defer adapter.deinit();
-            adapter.serveTlsContext(task.stream.stream.socket.handle, task.tls_context, task.config) catch {
+            adapter.serveTlsContext(task.stream.stream.socket.handle, task.tls_context, task.config, &task.stream.shutdown_flag) catch {
                 _ = task.stats.failed.fetchAdd(1, .monotonic);
             };
         }
@@ -616,10 +654,10 @@ pub fn Adapter(comptime App: type) type {
             const tls_context = zoda_http2_tls_context_new(certificate_file.ptr, private_key_file.ptr) orelse
                 return error.InvalidTlsConfiguration;
             defer zoda_http2_tls_context_del(tls_context);
-            try self.serveTlsContext(socket_fd, tls_context, .{});
+            try self.serveTlsContext(socket_fd, tls_context, .{}, null);
         }
 
-        fn serveTlsContext(self: *Self, socket_fd: c_int, tls_context: *TlsContext, config: ServerConfig) !void {
+        fn serveTlsContext(self: *Self, socket_fd: c_int, tls_context: *TlsContext, config: ServerConfig, shutdown_flag: ?*c_int) !void {
             const rv = zoda_http2_serve_tls(
                 tls_context,
                 socket_fd,
@@ -644,6 +682,7 @@ pub fn Adapter(comptime App: type) type {
                 timeoutNs(config.frame_read_timeout),
                 timeoutNs(config.response_write_timeout),
                 timeoutNs(config.idle_timeout),
+                shutdown_flag,
             );
             if (rv != 0) return error.Http2TlsFailed;
         }
@@ -1378,4 +1417,453 @@ test "HTTP/2 forced shutdown wakes and reaps an idle connection worker" {
     shutdownH2(&group, &registry, &stats, io, .{ .raw = .fromMilliseconds(20), .clock = .awake });
     try std.testing.expectEqual(@as(usize, 0), stats.active.load(.acquire));
     try std.testing.expect(registry.first == null);
+}
+
+// --- Real-TLS deadline, cancellation, and graceful-shutdown tests (#118) ---
+//
+// These drive the actual `serveTls` path over loopback with a TLS h2 client and
+// assert that every exit path returns the admission count, the process-wide
+// retained-byte counters, and the testing allocator to baseline. They never
+// claim to preempt a running application handler.
+
+const H2TlsApp = struct {
+    calls: *usize,
+    response_bytes: usize = 0,
+
+    fn dispatch(self: *const @This(), _: *zoda.router.Request) !zoda.response.Response {
+        self.calls.* += 1;
+        var response = zoda.response.Response.init(std.testing.allocator);
+        errdefer response.deinit();
+        if (self.response_bytes > 0) {
+            const body = try std.testing.allocator.alloc(u8, self.response_bytes);
+            defer std.testing.allocator.free(body);
+            @memset(body, 'x');
+            try response.text(200, body);
+        } else {
+            try response.text(200, "ok");
+        }
+        return response;
+    }
+};
+
+const H2TlsRunner = struct {
+    fn run(allocator: std.mem.Allocator, run_io: Io, listener: *net.Server, app: *const H2TlsApp, config: ServerConfig) !void {
+        const options = @import("tls_test_options");
+        return serveTls(H2TlsApp, allocator, run_io, listener, app, options.certificate_file, options.private_key_file, config);
+    }
+};
+
+fn h2Ms(value: i64) Io.Clock.Duration {
+    return .{ .raw = .fromMilliseconds(value), .clock = .awake };
+}
+
+fn h2TlsBaseConfig(stats: *ServerStats, budget: *ProcessBudget) ServerConfig {
+    return .{
+        .max_connections = 4,
+        .stats = stats,
+        .process_budget = budget,
+        .handshake_timeout = h2Ms(80),
+        .initial_connection_timeout = h2Ms(80),
+        .frame_read_timeout = h2Ms(80),
+        .response_write_timeout = h2Ms(80),
+        .idle_timeout = h2Ms(80),
+        .shutdown_grace_period = h2Ms(200),
+    };
+}
+
+fn h2AwaitActive(io: Io, stats: *const ServerStats, want: usize, timeout_ms: i64) !void {
+    const deadline = Io.Clock.Timestamp.now(io, .awake).addDuration(h2Ms(timeout_ms));
+    while (stats.active.load(.acquire) != want) {
+        if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.ConnectionStateTimeout;
+        try Io.sleep(io, .fromMilliseconds(2), .awake);
+    }
+}
+
+fn h2AwaitStreams(io: Io, process: *const ProcessStats, want: usize, timeout_ms: i64) !void {
+    const deadline = Io.Clock.Timestamp.now(io, .awake).addDuration(h2Ms(timeout_ms));
+    while (process.active_streams.load(.acquire) != want) {
+        if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.StreamStateTimeout;
+        try Io.sleep(io, .fromMilliseconds(2), .awake);
+    }
+}
+
+fn h2Connect(io: Io, listener: *net.Server) !net.Stream {
+    return net.IpAddress.connect(&listener.socket.address, io, .{ .mode = .stream, .protocol = .tcp });
+}
+
+fn h2ClientTimeout(fd: c_int, ms: u64) !void {
+    const tv = std.posix.timeval{
+        .sec = @intCast(ms / 1000),
+        .usec = @intCast((ms % 1000) * 1000),
+    };
+    const bytes = std.mem.asBytes(&tv);
+    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, bytes);
+    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, bytes);
+}
+
+fn h2ClientWriteAll(client: *anyopaque, bytes: []const u8) !void {
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const n = zoda_http2_test_client_write(client, bytes[offset..].ptr, bytes.len - offset);
+        if (n <= 0) return error.ClientWriteFailed;
+        offset += @intCast(n);
+    }
+}
+
+fn h2DrainClient(client: *anyopaque, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) void {
+    var buffer: [4096]u8 = undefined;
+    while (true) {
+        const n = zoda_http2_test_client_read(client, &buffer, buffer.len);
+        if (n <= 0) break;
+        out.appendSlice(allocator, buffer[0..@intCast(n)]) catch break;
+    }
+}
+
+fn h2GetWire(allocator: std.mem.Allocator) ![]u8 {
+    var wire: std.ArrayList(u8) = .empty;
+    errdefer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    var headers: std.ArrayList(u8) = .empty;
+    defer headers.deinit(allocator);
+    try h2GetHeaders(&headers, allocator);
+    try h2Frame(&wire, allocator, 0x01, 0x05, 1, headers.items);
+    return wire.toOwnedSlice(allocator);
+}
+
+fn h2ExpectBaseline(stats: *const ServerStats, process: *const ProcessStats) !void {
+    try std.testing.expectEqual(@as(usize, 0), stats.active.load(.acquire));
+    try expectH2Baseline(process);
+}
+
+test "HTTP/2 TLS slow handshake is reclaimed and returns to baseline" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var calls: usize = 0;
+    const app = H2TlsApp{ .calls = &calls };
+    var stats: ServerStats = .{};
+    var process: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &process);
+    var config = h2TlsBaseConfig(&stats, &budget);
+    config.handshake_timeout = h2Ms(50);
+    var future = try io.concurrent(H2TlsRunner.run, .{ allocator, io, &listener, &app, config });
+
+    const client = try h2Connect(io, &listener);
+    defer client.close(io);
+    try h2AwaitActive(io, &stats, 1, 2000);
+    try h2AwaitActive(io, &stats, 0, 2000);
+    try h2ExpectBaseline(&stats, &process);
+    try std.testing.expectEqual(@as(usize, 0), calls);
+    _ = future.cancel(io) catch {};
+    try h2ExpectBaseline(&stats, &process);
+}
+
+test "HTTP/2 TLS partial preface times out and returns to baseline" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var calls: usize = 0;
+    const app = H2TlsApp{ .calls = &calls };
+    var stats: ServerStats = .{};
+    var process: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &process);
+    var config = h2TlsBaseConfig(&stats, &budget);
+    config.initial_connection_timeout = h2Ms(50);
+    var future = try io.concurrent(H2TlsRunner.run, .{ allocator, io, &listener, &app, config });
+
+    const stream = try h2Connect(io, &listener);
+    defer stream.close(io);
+    try h2ClientTimeout(stream.socket.handle, 500);
+    const client = zoda_http2_test_client_connect(stream.socket.handle) orelse return error.TestTlsHandshakeFailed;
+    defer zoda_http2_test_client_destroy(client);
+    try std.testing.expect(zoda_http2_test_client_selected_h2(client) == 1);
+    try h2ClientWriteAll(client, "P");
+    try h2AwaitActive(io, &stats, 0, 2000);
+    try h2ExpectBaseline(&stats, &process);
+    try std.testing.expectEqual(@as(usize, 0), calls);
+    _ = future.cancel(io) catch {};
+    try h2ExpectBaseline(&stats, &process);
+}
+
+test "HTTP/2 TLS trickled frame header cannot refresh its budget" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var calls: usize = 0;
+    const app = H2TlsApp{ .calls = &calls };
+    var stats: ServerStats = .{};
+    var process: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &process);
+    var config = h2TlsBaseConfig(&stats, &budget);
+    config.frame_read_timeout = h2Ms(40);
+    config.idle_timeout = h2Ms(400);
+    var future = try io.concurrent(H2TlsRunner.run, .{ allocator, io, &listener, &app, config });
+
+    const stream = try h2Connect(io, &listener);
+    defer stream.close(io);
+    try h2ClientTimeout(stream.socket.handle, 500);
+    const client = zoda_http2_test_client_connect(stream.socket.handle) orelse return error.TestTlsHandshakeFailed;
+    defer zoda_http2_test_client_destroy(client);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    try wire.appendSlice(allocator, &.{ 0x00, 0x00 });
+    try h2ClientWriteAll(client, wire.items);
+    try h2AwaitActive(io, &stats, 0, 2000);
+    try h2ExpectBaseline(&stats, &process);
+    _ = future.cancel(io) catch {};
+    try h2ExpectBaseline(&stats, &process);
+}
+
+test "HTTP/2 TLS idle peer is closed on the idle budget" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var calls: usize = 0;
+    const app = H2TlsApp{ .calls = &calls };
+    var stats: ServerStats = .{};
+    var process: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &process);
+    var config = h2TlsBaseConfig(&stats, &budget);
+    config.idle_timeout = h2Ms(50);
+    var future = try io.concurrent(H2TlsRunner.run, .{ allocator, io, &listener, &app, config });
+
+    const stream = try h2Connect(io, &listener);
+    defer stream.close(io);
+    try h2ClientTimeout(stream.socket.handle, 500);
+    const client = zoda_http2_test_client_connect(stream.socket.handle) orelse return error.TestTlsHandshakeFailed;
+    defer zoda_http2_test_client_destroy(client);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    try h2ClientWriteAll(client, wire.items);
+    try h2AwaitActive(io, &stats, 0, 2000);
+    try h2ExpectBaseline(&stats, &process);
+    _ = future.cancel(io) catch {};
+    try h2ExpectBaseline(&stats, &process);
+}
+
+test "HTTP/2 TLS blocked reader is reclaimed without flushing the full body" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var calls: usize = 0;
+    const app = H2TlsApp{ .calls = &calls, .response_bytes = 1024 * 1024 };
+    var stats: ServerStats = .{};
+    var process: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &process);
+    var config = h2TlsBaseConfig(&stats, &budget);
+    config.response_write_timeout = h2Ms(60);
+    config.idle_timeout = h2Ms(60);
+    var future = try io.concurrent(H2TlsRunner.run, .{ allocator, io, &listener, &app, config });
+
+    const stream = try h2Connect(io, &listener);
+    defer stream.close(io);
+    const rcvbuf: c_int = 4096;
+    try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&rcvbuf));
+    try h2ClientTimeout(stream.socket.handle, 500);
+    const client = zoda_http2_test_client_connect(stream.socket.handle) orelse return error.TestTlsHandshakeFailed;
+    defer zoda_http2_test_client_destroy(client);
+    const wire = try h2GetWire(allocator);
+    defer allocator.free(wire);
+    try h2ClientWriteAll(client, wire);
+    // Stop reading: the echoed 1 MiB response must not be fully flushed.
+    try h2AwaitActive(io, &stats, 0, 2000);
+    var received: std.ArrayList(u8) = .empty;
+    defer received.deinit(allocator);
+    h2DrainClient(client, allocator, &received);
+    try std.testing.expect(received.items.len < 1024 * 1024);
+    try h2ExpectBaseline(&stats, &process);
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    _ = future.cancel(io) catch {};
+    try h2ExpectBaseline(&stats, &process);
+}
+
+test "HTTP/2 TLS peer reset with an open stream recovers accounting" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var calls: usize = 0;
+    const app = H2TlsApp{ .calls = &calls };
+    var stats: ServerStats = .{};
+    var process: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &process);
+    const config = h2TlsBaseConfig(&stats, &budget);
+    var future = try io.concurrent(H2TlsRunner.run, .{ allocator, io, &listener, &app, config });
+
+    const stream = try h2Connect(io, &listener);
+    try h2ClientTimeout(stream.socket.handle, 500);
+    const client = zoda_http2_test_client_connect(stream.socket.handle) orelse {
+        stream.close(io);
+        return error.TestTlsHandshakeFailed;
+    };
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    var headers: std.ArrayList(u8) = .empty;
+    defer headers.deinit(allocator);
+    try h2GetHeaders(&headers, allocator);
+    try h2Frame(&wire, allocator, 0x01, 0x04, 1, headers.items);
+    try h2ClientWriteAll(client, wire.items);
+    try h2AwaitActive(io, &stats, 1, 2000);
+    // Force a TCP RST while stream 1 is still open (no END_STREAM sent).
+    const linger = std.posix.linger{ .onoff = 1, .linger = 0 };
+    try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&linger));
+    zoda_http2_test_client_destroy(client);
+    stream.close(io);
+    try h2AwaitActive(io, &stats, 0, 2000);
+    try h2ExpectBaseline(&stats, &process);
+    try std.testing.expectEqual(@as(usize, 0), calls);
+    _ = future.cancel(io) catch {};
+    try h2ExpectBaseline(&stats, &process);
+}
+
+test "HTTP/2 graceful shutdown sends GOAWAY and drains an idle connection early" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var calls: usize = 0;
+    const app = H2TlsApp{ .calls = &calls };
+    var stats: ServerStats = .{};
+    var process: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &process);
+    var config = h2TlsBaseConfig(&stats, &budget);
+    config.shutdown_grace_period = h2Ms(1000);
+    config.idle_timeout = h2Ms(5000);
+    var future = try io.concurrent(H2TlsRunner.run, .{ allocator, io, &listener, &app, config });
+
+    const stream = try h2Connect(io, &listener);
+    defer stream.close(io);
+    try h2ClientTimeout(stream.socket.handle, 250);
+    const client = zoda_http2_test_client_connect(stream.socket.handle) orelse return error.TestTlsHandshakeFailed;
+    defer zoda_http2_test_client_destroy(client);
+    const wire = try h2GetWire(allocator);
+    defer allocator.free(wire);
+    try h2ClientWriteAll(client, wire);
+    var response: std.ArrayList(u8) = .empty;
+    defer response.deinit(allocator);
+    h2DrainClient(client, allocator, &response);
+    try std.testing.expect(h2HasFrame(response.items, 0x01, 1));
+    try h2AwaitActive(io, &stats, 1, 2000);
+
+    const started = Io.Clock.Timestamp.now(io, .awake);
+    _ = future.cancel(io) catch {};
+    const elapsed = started.untilNow(io).raw.nanoseconds;
+    var farewell: std.ArrayList(u8) = .empty;
+    defer farewell.deinit(allocator);
+    h2DrainClient(client, allocator, &farewell);
+    try std.testing.expect(h2HasFrame(farewell.items, 0x07, 0));
+    // An idle connection drains well before the full grace interval.
+    try std.testing.expect(elapsed < 500 * std.time.ns_per_ms);
+    try h2ExpectBaseline(&stats, &process);
+    try std.testing.expectEqual(@as(usize, 1), calls);
+}
+
+test "HTTP/2 graceful shutdown drains an in-flight accepted stream" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var calls: usize = 0;
+    const app = H2TlsApp{ .calls = &calls };
+    var stats: ServerStats = .{};
+    var process: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &process);
+    var config = h2TlsBaseConfig(&stats, &budget);
+    config.shutdown_grace_period = h2Ms(1000);
+    config.idle_timeout = h2Ms(5000);
+    var future = try io.concurrent(H2TlsRunner.run, .{ allocator, io, &listener, &app, config });
+
+    const stream = try h2Connect(io, &listener);
+    defer stream.close(io);
+    try h2ClientTimeout(stream.socket.handle, 400);
+    const client = zoda_http2_test_client_connect(stream.socket.handle) orelse return error.TestTlsHandshakeFailed;
+    defer zoda_http2_test_client_destroy(client);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    var headers: std.ArrayList(u8) = .empty;
+    defer headers.deinit(allocator);
+    try h2GetHeaders(&headers, allocator);
+    try h2Frame(&wire, allocator, 0x01, 0x04, 1, headers.items);
+    try h2ClientWriteAll(client, wire.items);
+    try h2AwaitActive(io, &stats, 1, 2000);
+    try h2AwaitStreams(io, &process, 1, 2000);
+
+    const started = Io.Clock.Timestamp.now(io, .awake);
+    const CancelCtx = struct {
+        future: *@TypeOf(future),
+        cancel_io: Io,
+        fn run(self: *@This()) void {
+            _ = self.future.cancel(self.cancel_io) catch {};
+        }
+    };
+    var cancel_ctx = CancelCtx{ .future = &future, .cancel_io = io };
+    var cancel_task = try io.concurrent(CancelCtx.run, .{&cancel_ctx});
+    try Io.sleep(io, .fromMilliseconds(20), .awake);
+    var finish: std.ArrayList(u8) = .empty;
+    defer finish.deinit(allocator);
+    try h2Frame(&finish, allocator, 0x00, 0x01, 1, &.{});
+    try h2ClientWriteAll(client, finish.items);
+    _ = cancel_task.await(io);
+    const elapsed = started.untilNow(io).raw.nanoseconds;
+    try h2ExpectBaseline(&stats, &process);
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    try std.testing.expect(elapsed < 700 * std.time.ns_per_ms);
+}
+
+test "HTTP/2 forced shutdown reclaims a stalled connection after grace" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var calls: usize = 0;
+    const app = H2TlsApp{ .calls = &calls };
+    var stats: ServerStats = .{};
+    var process: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &process);
+    var config = h2TlsBaseConfig(&stats, &budget);
+    config.shutdown_grace_period = h2Ms(80);
+    config.idle_timeout = h2Ms(5000);
+    var future = try io.concurrent(H2TlsRunner.run, .{ allocator, io, &listener, &app, config });
+
+    const stream = try h2Connect(io, &listener);
+    defer stream.close(io);
+    try h2ClientTimeout(stream.socket.handle, 400);
+    const client = zoda_http2_test_client_connect(stream.socket.handle) orelse return error.TestTlsHandshakeFailed;
+    defer zoda_http2_test_client_destroy(client);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    var headers: std.ArrayList(u8) = .empty;
+    defer headers.deinit(allocator);
+    try h2GetHeaders(&headers, allocator);
+    try h2Frame(&wire, allocator, 0x01, 0x04, 1, headers.items);
+    try h2ClientWriteAll(client, wire.items);
+    try h2AwaitActive(io, &stats, 1, 2000);
+    try h2AwaitStreams(io, &process, 1, 2000);
+
+    const started = Io.Clock.Timestamp.now(io, .awake);
+    _ = future.cancel(io) catch {};
+    const elapsed = started.untilNow(io).raw.nanoseconds;
+    // The stream never completes, so shutdown must wait out grace then force.
+    try std.testing.expect(elapsed >= 60 * std.time.ns_per_ms);
+    try h2ExpectBaseline(&stats, &process);
+    try std.testing.expectEqual(@as(usize, 0), calls);
 }

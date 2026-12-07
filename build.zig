@@ -81,6 +81,12 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "zoda", .module = mod }},
         });
         http2_mod.link_libc = true;
+        // A distinct options instance: the same generated file cannot root two
+        // modules in one compilation (the zoda dependency already has one).
+        const http2_tls_options = b.addOptions();
+        http2_tls_options.addOptionPath("certificate_file", openssl_source.path(b, "demos/guide/servercert.pem"));
+        http2_tls_options.addOptionPath("private_key_file", openssl_source.path(b, "demos/guide/serverkey.pem"));
+        http2_mod.addOptions("tls_test_options", http2_tls_options);
         http2_mod.addIncludePath(b.path("src/nghttp2_version"));
         http2_mod.addIncludePath(nghttp2_dep.path("nghttp2-5c7df8fa815ac1004d9ecb9d1f7595c4d37f46e1/lib/includes"));
         http2_mod.addCSourceFile(.{ .file = b.path("src/http2_nghttp2.c"), .flags = &.{} });

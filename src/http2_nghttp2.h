@@ -48,6 +48,13 @@ zoda_http2_session *zoda_http2_session_new(
     uint64_t reset_burst, uint64_t reset_rate);
 void zoda_http2_session_get_stats(const zoda_http2_session *session,
                                   zoda_http2_session_stats *stats);
+/* Begin graceful shutdown: submit GOAWAY naming the last processed stream so
+   already accepted streams may finish while new ones are refused. Returns 0 on
+   success. Idempotent. */
+int zoda_http2_session_begin_graceful_shutdown(zoda_http2_session *session);
+/* Nonzero once nghttp2 wants neither further reads nor writes, i.e. every
+   accepted stream has been handled after GOAWAY and the connection may close. */
+int zoda_http2_session_drained(const zoda_http2_session *session);
 void zoda_http2_session_del(zoda_http2_session *session);
 int zoda_http2_session_feed(zoda_http2_session *session, const uint8_t *data,
                             size_t len, size_t *consumed);
@@ -69,10 +76,11 @@ int zoda_http2_serve_tls(zoda_http2_tls_context *tls_context, int socket_fd,
                            size_t max_process_header_bytes,
                            zoda_http2_budget_fn budget, void *budget_context,
                           uint64_t reset_burst, uint64_t reset_rate,
-                          uint64_t handshake_timeout_ns,
-                          uint64_t initial_connection_timeout_ns,
-                          uint64_t frame_read_timeout_ns,
-                          uint64_t response_write_timeout_ns,
-                          uint64_t idle_timeout_ns);
+                           uint64_t handshake_timeout_ns,
+                           uint64_t initial_connection_timeout_ns,
+                           uint64_t frame_read_timeout_ns,
+                           uint64_t response_write_timeout_ns,
+                           uint64_t idle_timeout_ns,
+                           int *shutdown_flag);
 
 #endif

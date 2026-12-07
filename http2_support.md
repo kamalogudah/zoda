@@ -86,13 +86,26 @@ frame payload. Idle time measures silence between received TLS application
 data; whichever of idle or current-frame deadline expires first closes the
 connection. A slow-drip frame therefore cannot refresh its frame budget.
 
-On listener cancellation, admission stops. Existing connections continue to
-serve accepted streams during the grace interval. After grace, the registry
-calls `shutdown(2)` on sockets and cancels/joins the connection task group.
-The server does not currently send GOAWAY; streams still in progress at forced
-shutdown are interrupted. Clients must treat those streams as interrupted and
-retry only when safe. The task group is joined before TLS context teardown and
-the active-connection count is asserted back at zero.
+On listener cancellation, admission stops and the runtime signals every active
+connection to begin graceful shutdown. Each signaled connection sends GOAWAY
+naming its last processed stream: already accepted streams may finish, while
+nghttp2 ignores HEADERS that would open a newer stream and the adapter resets
+any such late stream with `REFUSED_STREAM`. The runtime then waits *up to*
+`shutdown_grace_period` for the active-connection count to reach zero, polling
+as workers drain; it does not sleep the full interval when connections finish
+early. Whatever remains after grace is force-closed with `shutdown(2)`, and the
+connection task group is canceled/joined. Streams still in progress at forced
+shutdown are interrupted; clients must treat them as interrupted and retry only
+when safe. The task group is joined before TLS context teardown and the
+active-connection count is asserted back at zero.
+
+The shutdown signal is a per-connection flag polled by the OpenSSL adapter's
+`poll(2)` waits (at most 25 ms between checks), so an idle or handshaking
+connection notices cancellation promptly rather than only at its next I/O
+deadline. Once a connection is draining, its reads use the ordinary I/O
+deadlines again and the caller's grace expiry force-closes the socket if the
+peer never finishes. A connection still in the TLS handshake when shutdown
+arrives is closed without GOAWAY (it never became an HTTP/2 connection).
 
 `App.dispatch` executes synchronously on a connection worker. Closing its
 socket cannot preempt a handler already running. Shutdown waits for transport
@@ -265,6 +278,30 @@ each capped at the configured `ProcessLimits` (64 MiB defaults) regardless of ho
 many connections or listeners exist. Without a shared budget, multiply the
 per-listener envelope by the number of listeners. Add the transient drained-output
 copy, nghttp2/OpenSSL session state, and allocator metadata when sizing RSS.
+
+### Deadline, cancellation, and shutdown verification (#118)
+
+`zig build test-http2 -Dhttp2=true` also drives the real `serveTls` path over
+loopback with a TLS `h2` client and asserts that every exit path returns the
+admission count, the process-wide retained-byte counters, and the testing
+allocator to baseline:
+
+- **Slow handshake:** an accepted peer that sends no ClientHello is closed on
+  the absolute handshake budget.
+- **Partial preface / trickled frame / idle peer:** each is closed on its own
+  absolute budget; a slow-drip frame cannot refresh its frame deadline.
+- **Blocked reader:** a client that stops reading is reclaimed without the full
+  response being flushed.
+- **Peer reset:** a TCP RST with an open stream releases its retained bytes.
+- **Graceful shutdown:** an idle connection receives GOAWAY and drains well
+  before the full grace interval; an in-flight accepted stream finishes during
+  grace.
+- **Forced shutdown:** a connection that cannot drain is force-closed after the
+  grace interval and its worker is reaped.
+
+No test claims application-handler preemption; the synchronous `App.dispatch`
+contract above is unchanged. The HTTP/1 deadline and shutdown tests are
+unmodified and remain green.
 
 Before adding the dependency:
 

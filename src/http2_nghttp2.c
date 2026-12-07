@@ -57,6 +57,7 @@ struct zoda_http2_session {
   zoda_http2_budget_fn budget;
   void *budget_context;
   zoda_http2_stream *streams;
+  int draining;
 };
 
 static void record_limit_rejection(zoda_http2_session *session) {
@@ -153,7 +154,10 @@ static int on_begin_headers(nghttp2_session *inner, const nghttp2_frame *frame,
   if (frame->hd.type != NGHTTP2_HEADERS || frame->headers.cat != NGHTTP2_HCAT_REQUEST)
     return 0;
   zoda_http2_session *session = user_data;
-  if (session->active_streams >= session->max_process_streams ||
+  /* During graceful shutdown no new stream is admitted; already accepted ones
+     keep draining. Refusal stays scoped to this stream (REFUSED_STREAM). */
+  if (session->draining ||
+      session->active_streams >= session->max_process_streams ||
       !session->budget(session->budget_context, 0, 1, 1)) {
     record_limit_rejection(session);
     (void)nghttp2_submit_rst_stream(inner, NGHTTP2_FLAG_NONE, frame->hd.stream_id, NGHTTP2_REFUSED_STREAM);
@@ -578,6 +582,23 @@ void zoda_http2_session_get_stats(const zoda_http2_session *session,
   stats->active_header_bytes = session->buffered_header_bytes;
   stats->resets = session->resets;
   stats->limit_rejections = session->limit_rejections;
+}
+
+int zoda_http2_session_begin_graceful_shutdown(zoda_http2_session *session) {
+  if (!session || !session->inner) return -1;
+  if (session->draining) return 0;
+  session->draining = 1;
+  /* Name the last processed stream so accepted streams may finish; nghttp2
+     ignores HEADERS that would open a newer stream after GOAWAY. */
+  const int32_t last = nghttp2_session_get_last_proc_stream_id(session->inner);
+  return nghttp2_submit_goaway(session->inner, NGHTTP2_FLAG_NONE, last,
+                               NGHTTP2_NO_ERROR, NULL, 0);
+}
+
+int zoda_http2_session_drained(const zoda_http2_session *session) {
+  if (!session || !session->inner) return 1;
+  return nghttp2_session_want_read(session->inner) == 0 &&
+         nghttp2_session_want_write(session->inner) == 0;
 }
 
 void zoda_http2_session_del(zoda_http2_session *session) {
