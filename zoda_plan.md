@@ -18,8 +18,9 @@ this document specify intended behaviour; they are not compiled implementation.
 
 The project includes transport hardening, a rebuild/restart development loop,
 templating, and stateful plugins in its roadmap. HTTP/2 had a separate
-feasibility gate; it is not a prerequisite for the first HTTP/1.1 release, and
-Zoda is HTTP/1.1-only (§4.2.6).
+feasibility gate; it is not a prerequisite for the first HTTP/1.1 release.
+Zoda's default and stable transport is HTTP/1.1; HTTP/2 is an opt-in listener
+on the primary target (§4.2.6).
 
 ## 2. Architecture and first deliverable
 
@@ -908,17 +909,26 @@ zig build test-hardening -Doptimize=ReleaseSafe --summary all   # 10/10
 ### Phase 2c — HTTP/2 feasibility
 
 - [x] Check HTTP/2 server support for the pinned transport and record primary
-      documentation or an upstream issue. Unsupported upstream; Zoda is
-      HTTP/1.1-only (issue #19, §4.2.6).
+      documentation or an upstream issue. The pinned transport is unsupported;
+      the opt-in nghttp2 listener now supersedes the HTTP/1.1-only outcome
+      (issue #19, §4.2.6).
 - **Exit:** either a separately scoped integration-tested adapter, or an explicit
       HTTP/1.1-only support statement. Do not build a partial protocol parser.
 
 ### §4.2.6 Phase 2c HTTP/2 feasibility — issue #19
 
-**Outcome: HTTP/1.1 only.** Zoda supports HTTP/1.0 and HTTP/1.1 over cleartext
-TCP and optional native TLS (HTTP/1.1 ALPN). It does not support HTTP/2 in any form: not prior-knowledge h2c, not the
-h2c `Upgrade`, and not h2 over TLS. No adapter is chosen or scheduled, and
-HTTP/2 does not block the first HTTP/1.1 release.
+**Update (2026-12-07):** Superseded on the primary target by the separately
+scoped, opt-in nghttp2 transport. See
+[ADR-0005](adr_0005_http2_deployment.md) and
+[http2_support.md](http2_support.md). The HTTP/1 transport remains HTTP/1.0/1.1
+only and still rejects prior-knowledge h2c and ignores `Upgrade: h2c`. The
+historical decision below is retained as the original record.
+
+**Historical outcome: HTTP/1.1 only.** At the time, Zoda supported HTTP/1.0 and
+HTTP/1.1 over cleartext TCP and optional native TLS (HTTP/1.1 ALPN). It did not
+support HTTP/2 in any form: not prior-knowledge h2c, not the h2c `Upgrade`, and
+not h2 over TLS. No adapter was chosen or scheduled, and HTTP/2 did not block
+the first HTTP/1.1 release.
 
 **Current TLS note (issue #110):** native TLS is now implemented separately
 through pinned OpenSSL 3.5.10 (ADR-0004). It negotiates `http/1.1` only; this
@@ -1953,9 +1963,12 @@ Remaining decisions have explicit gates:
 - ~~Response streaming API~~ — resolved in Phase 2b as buffered-only for the
   first HTTP/1.1 release (issue #18, §4.2.5). Streaming stays unsupported
   until a reopening condition there is met and a separate ADR is approved.
-- ~~HTTP/2 support~~ — resolved in Phase 2c as HTTP/1.1-only: the pinned
-  `std.http` has no HTTP/2 server (issue #19, §4.2.6). HTTP/2 stays
-  unsupported until a reopening condition there is met.
+- ~~HTTP/2 support~~ — the original Phase 2c decision was HTTP/1.1-only because
+  the pinned `std.http` has no HTTP/2 server (issue #19, §4.2.6). It is now
+  superseded on `x86_64-linux-gnu` by the opt-in nghttp2 h2-only TLS listener;
+  see [ADR-0005](adr_0005_http2_deployment.md) and
+  [http2_support.md](http2_support.md). HTTP/1.x remains the default and stable
+  transport, and reverse-proxy termination remains supported elsewhere.
 - ~~Inertia server-side rendering~~ — resolved as optional SSR through a
   plugin-owned client with one deadline and client-rendering fallback
   (issue [#78](https://github.com/kamalogudah/zoda/issues/78), §4.2.14).

@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
     const mcp_dep = b.dependency("mcp", .{ .target = target, .optimize = optimize });
-    const enable_http2 = b.option(bool, "http2", "Build the experimental nghttp2 adapter and tests") orelse false;
+    const enable_http2 = b.option(bool, "http2", "Build the opt-in nghttp2 HTTP/2 adapter and tests") orelse false;
     const openssl_dep = b.dependency("openssl", .{});
     const openssl_source = openssl_dep.path("openssl-3.5.10");
     const openssl_build = b.addSystemCommand(&.{ "sh", "-c" });
@@ -120,9 +120,9 @@ pub fn build(b: *std.Build) void {
         });
         const http2_tests = b.addTest(.{ .root_module = http2_mod });
         const http2_test_run = b.addRunArtifact(http2_tests);
-        const http2_test_step = b.step("test-http2", "Run experimental nghttp2 adapter tests");
+        const http2_test_step = b.step("test-http2", "Run opt-in nghttp2 HTTP/2 adapter tests");
         http2_test_step.dependOn(&http2_test_run.step);
-        const http2_step = b.step("http2", "Compile the experimental nghttp2 adapter");
+        const http2_step = b.step("http2", "Compile the opt-in nghttp2 HTTP/2 adapter");
         http2_step.dependOn(&http2_tests.step);
 
         const probe_module = b.createModule(.{
@@ -141,7 +141,7 @@ pub fn build(b: *std.Build) void {
         build_probe_step.dependOn(&install_probe.step);
         const probe_run = b.addRunArtifact(probe_exe);
         probe_run.addPassthruArgs();
-        const probe_step = b.step("http2-probe", "Run a one-connection experimental HTTP/2 server (h2c or TLS/h2)");
+        const probe_step = b.step("http2-probe", "Run a one-connection local HTTP/2 smoke probe (h2c or TLS/h2)");
         probe_step.dependOn(&probe_run.step);
 
         const server_module = b.createModule(.{

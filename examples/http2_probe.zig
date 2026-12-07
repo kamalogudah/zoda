@@ -1,8 +1,10 @@
-//! One-connection HTTP/2 smoke server for the experimental nghttp2 adapter.
+//! One-connection HTTP/2 smoke server for the opt-in nghttp2 adapter.
+//! Not a production server: it accepts exactly one connection and exits.
 //! Cleartext: `zig build http2-probe -Dhttp2=true -- 18972` and
 //! `curl --http2-prior-knowledge http://127.0.0.1:18972/`.
 //! TLS: `zig build http2-probe -Dhttp2=true -- --tls cert.pem key.pem 18973`;
 //! curl with `--http2 --cacert cert.pem https://localhost:18973/`.
+//! Use `build-http2-server`/`http2-server` for the bounded production listener.
 const std = @import("std");
 const zoda = @import("zoda");
 const h2 = @import("zoda-http2");

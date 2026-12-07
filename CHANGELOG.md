@@ -110,6 +110,13 @@ All notable changes to Zoda are recorded here. The format follows
 
 ### Changed
 
+- Published the production HTTP/2 support contract. `http2_support.md`,
+  `README.md`, `SUPPORTED_API.md`, `PLATFORM.md`, ADR-0002/0003/0005, and the
+  HTTP/2 examples now state the exact nghttp2 pin, license, platform/toolchain
+  matrix, build prerequisites, server API and defaults, request/response
+  conversion, TLS/ALPN topology, overload behavior, deadlines, shutdown,
+  stats, allocator/thread-safety obligations, unsupported features, and the
+  real-client integration evidence (#119).
 - **Toolchain upgraded to Zig 0.17.1**, the latest stable release. This is
   now the exact pin and the `minimum_zig_version` floor. Zig 0.16.0 is no
   longer supported. Updated in `build.zig.zon`, CI, `PLATFORM.md`,

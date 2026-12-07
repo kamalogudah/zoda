@@ -1,4 +1,4 @@
-//! Experimental HTTP/2 adapter using nghttp2 for protocol framing/HPACK.
+//! Opt-in HTTP/2 adapter using nghttp2 for protocol framing/HPACK.
 //!
 //! This module is opt-in (`zig build test-http2 -Dhttp2=true`) and intentionally
 //! separate from the HTTP/1 wire adapter. nghttp2's native library is required
@@ -642,7 +642,7 @@ pub fn Adapter(comptime App: type) type {
         }
 
         /// Serves one accepted TCP descriptor after a TLS handshake that must
-        /// negotiate ALPN `h2`. This experimental OpenSSL path does not offer
+        /// negotiate ALPN `h2`. This OpenSSL path does not offer
         /// HTTP/1.1 fallback; applications that need mixed ALPN should route
         /// the HTTP/1 protocol to its separate existing server listener.
         pub fn serveTlsFd(

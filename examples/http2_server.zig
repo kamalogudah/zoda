@@ -1,5 +1,13 @@
 //! Dedicated bounded HTTP/2 TLS server example.
 //! `zig build http2-server -Dhttp2=true -- cert.pem key.pem 18443 [max-connections [handshake-ms initial-ms frame-ms write-ms idle-ms shutdown-ms]]`
+//!
+//! This is the production listener entrypoint: bounded concurrent connections,
+//! ALPN `h2` only, no HTTP/1.1 fallback. The one-connection `http2-probe` is a
+//! local smoke test (h2c by default, optional TLS), not this server.
+//!
+//! Local checks:
+//!   curl --http2 --cacert cert.pem https://localhost:18443/
+//!   h2load -n 128 -c 8 -m 16 https://localhost:18443/
 const std = @import("std");
 const zoda = @import("zoda");
 const h2 = @import("zoda-http2");

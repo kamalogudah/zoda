@@ -51,7 +51,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes curl nghttp2-client
-      - name: Build and test experimental nghttp2 transport
+      - name: Build and test opt-in nghttp2 HTTP/2 transport
         run: |
           zig build test-http2 build-http2-probe build-http2-server -Dhttp2=true --summary all
           python3 tests/http2_real_client.py ./zig-out/bin/zoda-http2-server ./zig-out/bin/zoda-http2-probe

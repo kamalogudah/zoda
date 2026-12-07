@@ -106,8 +106,10 @@ not available":
 - **Range requests / `static.zig`.** `static.zig` stays buffered. Serving files
   with `Range`, `If-Range`, and 206/416 is a follow-up that can build on
   `streamBody` with a bounded `length`.
-- **Backpressure beyond the deadline, trailers, compression of streamed
-  bodies, and HTTP/2** remain unsupported.
+- **Backpressure beyond the deadline, trailers, and compression of streamed
+  bodies** remain unsupported. HTTP/1.x can stream `BodyStream`; the opt-in
+  HTTP/2 adapter remains buffered-only and answers a streamed response with
+  `501` ([http2_support.md](http2_support.md)).
 - **A file helper.** A source over `std.Io.File` needs the app's `Io`; apps wrap
   it in `read`/`close` for now.
 

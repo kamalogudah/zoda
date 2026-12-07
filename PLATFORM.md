@@ -54,41 +54,67 @@ release in [ADR-0004](adr_0004_tls_provider.md), and require the full TLS-enable
 CI run before merging the update. OpenSSL 3.5 is an LTS branch currently
 supported upstream through 2030-04-08.
 
-### Experimental HTTP/2 build
+### HTTP/2 build and runtime
 
-HTTP/2 is an opt-in experimental build on `x86_64-linux-gnu`:
+HTTP/2 is an opt-in production listener on `x86_64-linux-gnu`; it is not part
+of the default build or stable API. Build and test it with
 `zig build test-http2 -Dhttp2=true`. It uses nghttp2 commit
-`5c7df8fa815ac1004d9ecb9d1f7595c4d37f46e1` (nghttp2 1.68.1) with Zig package hash
-`N-V-__8AAHFQVgBhLrNKt3oni7RohxjsZw5rjtE1fOyEWx-l`. The dependency is lazy;
-the normal HTTP/1 build does not fetch or link it. The opt-in build compiles the
-pinned nghttp2 protocol sources and OpenSSL sources and requires the same C
-build prerequisites. The adapter and probe are not currently covered on other
-targets.
+`5c7df8fa815ac1004d9ecb9d1f7595c4d37f46e1` (nghttp2 1.68.1, MIT license) with
+Zig package hash `N-V-__8AAHFQVgBhLrNKt3oni7RohxjsZw5rjtE1fOyEWx-l`. The
+dependency is lazy (`.lazy = true`); the normal HTTP/1 build does not fetch or
+link it. The opt-in build compiles the pinned nghttp2 protocol sources and
+OpenSSL sources from source and requires the same C build prerequisites: a C
+compiler, `make`, and Perl, plus Zig `0.17.1`. No system nghttp2 or OpenSSL
+development packages are used.
 
-The one-connection probe supports cleartext prior-knowledge h2c for local
-adapter checks. Production runtime coverage uses `examples/http2_server.zig`,
-the bounded TLS listener negotiating ALPN `h2`; there is no HTTP/1.1 fallback.
-Buffered responses only are supported; streamed Zoda responses receive 501.
-Callbacks dispatch synchronously within a connection and separate connections
-run concurrently. The app and response allocator must be safe across connections.
+| Dimension | Supported |
+| --- | --- |
+| Zig | `0.17.1` exact |
+| Target | `x86_64-linux-gnu` |
+| TLS | Pinned OpenSSL 3.5.10 LTS, TLS 1.2 minimum, ALPN `h2` only |
+| HTTP/2 | nghttp2 1.68.1, lazy opt-in dependency |
+| Response bodies | Buffered only; `BodyStream` returns `501` |
+| HTTP/1.1 on the same port | Not supported |
+
+The one-connection probe supports cleartext prior-knowledge h2c, plus an
+optional one-connection TLS mode, for local adapter checks. It is not a browser
+substitute and not a production server.
+Production runtime coverage uses `examples/http2_server.zig`, the bounded
+multi-connection TLS listener negotiating ALPN `h2`; there is no HTTP/1.1
+fallback. Buffered responses only are supported; streamed Zoda responses
+receive `501`. Callbacks dispatch synchronously within a connection and separate
+connections run concurrently. The allocator, app response allocator, and shared
+app/plugin state must be safe across connections.
+
+Defaults: 128 admitted connections, 64 streams per connection, 1 MiB request
+body per stream, 4 MiB aggregate request body per connection, 4 MiB aggregate
+response body per connection, 64 MiB process-wide request-body/response-body/
+header budgets, 10 s TLS handshake, 10 s initial preface, 60 s frame read, 10 s
+response write, 30 s idle, and 10 s shutdown grace. Certificate rotation requires
+a listener restart. Admission exhaustion closes the socket without an HTTP
+response; a refused stream is reset with `REFUSED_STREAM`; header/body overflows
+yield `431`/`413`; an over-budget response becomes `503`; malformed protocol
+input emits `GOAWAY`.
 
 Resource use is bounded at per-stream, per-connection, and process-wide scopes
 (`http2_transport.Limits` and `ProcessLimits`/`ProcessBudget`); share one
-`ProcessBudget` across listeners for a single process-wide envelope. Rapid-reset,
-CONTINUATION-flood, oversized header/body, aggregate-exhaustion, backpressure,
-allocation-failure, and accounting-recovery behavior are covered by the adapter
-tests and the real-client suite. The memory envelope, narrowest-scope rejection
-contract, and the nghttp2 advisory review are recorded in `http2_support.md`
-(#117). HTTP/1 resource behavior is independent and unchanged.
+`ProcessBudget` across listeners for a single process-wide envelope.
+Rapid-reset, CONTINUATION-flood, aggregate-exhaustion, allocation-failure, and
+accounting-recovery behavior are covered by the adapter tests. The real-client
+suite covers oversized bodies, backpressure, deadlines, admission, and bounded
+RSS. The memory envelope, narrowest-scope rejection contract, request/response
+conversion, TLS topology, and the nghttp2 advisory review are recorded in
+`http2_support.md`. HTTP/1 resource behavior is independent and unchanged.
 
 To reproduce the real-client integration suite with the pinned compiler from
 the repository root, install `curl`, `openssl`, and `nghttp2-client` (provides
 `h2load`), then run:
 
 ```sh
-zig build build-http2-probe build-http2-server -Dhttp2=true
+zig build test-http2 -Dhttp2=true --summary all
+zig build build-http2-probe build-http2-server -Dhttp2=true --summary all
 python3 tests/http2_real_client.py ./zig-out/bin/zoda-http2-server ./zig-out/bin/zoda-http2-probe
-zig build build-http2-probe build-http2-server -Dhttp2=true -Doptimize=ReleaseSafe
+zig build build-http2-probe build-http2-server -Dhttp2=true -Doptimize=ReleaseSafe --summary all
 python3 tests/http2_real_client.py ./zig-out/bin/zoda-http2-server ./zig-out/bin/zoda-http2-probe
 ```
 
@@ -97,7 +123,9 @@ recovery, multiplexing (`h2load -c 1 -m 16`), and simultaneous TCP clients
 (`h2load -c 8 -m 1`). It uses the one-connection h2c probe only for the
 adapter-specific cleartext checks. CI records client versions and runs both
 optimization modes; the suite gives an actionable prerequisite message when
-`h2load` is missing.
+`h2load` is missing. Production support is gated on these commands passing for
+the merge commit, including the real-client suite in both Debug and ReleaseSafe.
+Record the CI run URL on issue #119 before closing the support contract.
 
 **Static-file confinement** (`zoda.static`, ADR-0001 §4.2.11) requires Linux
 5.6 or later for `openat2(2)` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |

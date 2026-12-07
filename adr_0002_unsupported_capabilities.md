@@ -20,6 +20,14 @@ lists capabilities Zoda does not support:
 - runtime template loading
 - directory listing and index-file lookup
 
+**Status update (2026-12-07):** native TLS and the opt-in HTTP/2 listener are
+now implemented. Native TLS is recorded in
+[ADR-0004](adr_0004_tls_provider.md); HTTP/2 is recorded in
+[ADR-0005](adr_0005_http2_deployment.md) and
+[http2_support.md](http2_support.md). The entries below retain the original
+decision record, with current-state updates where noted. The current support
+contract is in [SUPPORTED_API.md](SUPPORTED_API.md).
+
 ADR-0001 deferred each one. Some were deferred for lack of a demonstrated need
 (streaming in §4.2.5, named captures in Phase 4). Some were deferred because
 the pinned transport cannot support them (HTTP/2 and TLS in §4.2.6). The rest
@@ -62,8 +70,12 @@ The following constraints from ADR-0001 apply to every option below:
 
 Recommended order: 1 → 2 → 4 → 3. After that, 5 and 6 when a concrete route
 or app needs them. Then 7. Then 8 and 9, only with a maintained dependency.
-Native TLS is supported after its provider ADR; until HTTP/2 lands, a reverse
-proxy remains the supported deployment for HTTP/2.
+Native TLS was approved in [ADR-0004](adr_0004_tls_provider.md) and implemented
+for the primary target. HTTP/2 was implemented as an opt-in h2-only TLS listener
+in [ADR-0005](adr_0005_http2_deployment.md); see
+[http2_support.md](http2_support.md) for the production contract. A reverse
+proxy remains a supported deployment for targets or topologies outside those
+contracts.
 
 ## 3. Low tier
 
@@ -288,8 +300,9 @@ supported deployment.
 
 **Current state.** `server.Config.tls` uses the OpenSSL 3.5.10 adapter in
 `src/tls.zig` / `src/tls_openssl.c`. The handshake precedes HTTP parsing and
-uses the initial header deadline. ALPN selects only `http/1.1`; HTTP/2 remains
-unsupported.
+uses the initial header deadline. The HTTP/1 TLS listener's ALPN selects only
+`http/1.1`. HTTP/2 is implemented separately as an h2-only TLS listener; see
+§5.3 and [ADR-0005](adr_0005_http2_deployment.md).
 
 **Options recorded before ADR-0004.**
 
@@ -318,10 +331,17 @@ the primary platform. Reverse-proxy TLS termination remains supported.
 
 ### 5.3 HTTP/2
 
-**Current state.** HTTP/1.0 and HTTP/1.1 only (ADR-0001 §4.2.6). The h2c
-prior-knowledge preface is rejected with 400, and `Upgrade: h2c` is ignored.
+**Current state (implemented 2026-12-07).** HTTP/2 is implemented as an
+opt-in, h2-only TLS listener in `src/http2_transport.zig` and
+`src/http2_nghttp2.c` using pinned nghttp2 1.68.1. It is not part of the
+default build or stable API. The HTTP/1 transport remains HTTP/1.0/1.1 only:
+it still rejects the h2c prior-knowledge preface with 400 and ignores
+`Upgrade: h2c`. The separate one-connection probe supports local
+prior-knowledge h2c; it is not a browser substitute or production server. The
+production contract is [ADR-0005](adr_0005_http2_deployment.md) and
+[http2_support.md](http2_support.md).
 
-**Reopening conditions (unchanged).** Any one of these:
+**Reopening conditions (historical).** Any one of these:
 
 - `std.http` ships an HTTP/2 server
 - a maintained HTTP/2 library is proposed in its own ADR
@@ -343,9 +363,11 @@ prior-knowledge preface is rejected with 400, and `Upgrade: h2c` is ignored.
 - Integration tests against real h2 clients such as curl `--http2` and h2load,
   plus hardening scenarios equivalent to `src/hardening.zig`.
 
-**Recommendation.** Do not reopen until both §5.1 and §5.2 exist. Until then,
-TLS and HTTP/2 terminate at a reverse proxy (nginx, Caddy, HAProxy) that
-forwards HTTP/1.1 to Zoda.
+**Recommendation (historical).** Do not reopen until both §5.1 and §5.2 exist.
+Until then, TLS and HTTP/2 terminate at a reverse proxy (nginx, Caddy, HAProxy)
+that forwards HTTP/1.1 to Zoda. The implemented opt-in listener supersedes this
+recommendation on `x86_64-linux-gnu`; a reverse proxy remains a supported
+deployment for other targets or topologies.
 
 ## 6. Consequences
 

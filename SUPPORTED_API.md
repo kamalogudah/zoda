@@ -372,19 +372,34 @@ dotfiles, and no URL prefix (`max_file_bytes` itself is unbounded). Session
 keys, clock, and lifetime have no usable defaults; supply all
 three explicitly.
 
-HTTP/2 is available as an experimental, opt-in nghttp2 module; it is not part
-of the default build or stable API. Build with `-Dhttp2=true` and use the
-separate `zoda-http2` module. `http2_transport.serveTls` is the bounded,
-multi-connection production listener. It validates certificate/key before
-acceptance, negotiates ALPN `h2` only, applies socket I/O timeouts, and drains
-then shuts down active connections on listener stop. HTTP/1 fallback and
-shared-port ALPN routing are not provided; use separate TLS listeners. The
-one-connection probe remains for local/trusted-hop h2c tests. Responses are
-buffered only (`BodyStream` maps to 501). The adapter bounds concurrent streams,
-per-stream headers and bodies, aggregate buffered request bodies, and rapid
-resets. Dispatch callbacks execute synchronously per connection. See
-[HTTP/2 support notes](http2_support.md) and [ADR-0005](adr_0005_http2_deployment.md). Automatic
-405/`Allow`, named captures, and a route DSL are unsupported.
+HTTP/2 is an opt-in production listener on `x86_64-linux-gnu`, not part of the
+default build or stable API. Build with `-Dhttp2=true` and import the separate
+`zoda-http2` module. `http2_transport.serveTls` is the bounded,
+multi-connection TLS listener. It serves a caller-owned listener, validates the
+certificate chain and matching key before accepting, negotiates ALPN `h2` only,
+applies socket I/O timeouts, and drains then shuts down active connections on
+listener stop. HTTP/1.1 fallback, shared-port ALPN routing, server push, and h2c
+upgrade are not provided; use separate TLS listeners. The one-connection probe
+is only a local/trusted-hop smoke test (h2c by default, optional one-connection
+TLS), not a production server.
+
+Defaults: 128 admitted connections, 64 streams per connection, 1 MiB request
+body per stream, 4 MiB aggregate request body per connection, 4 MiB aggregate
+response body per connection, 64 MiB process-wide request-body/response-body/
+header budgets, 10 s TLS handshake, 10 s initial preface, 60 s frame read, 10 s
+response write, 30 s idle, and 10 s shutdown grace. Admission exhaustion closes
+the socket without an HTTP response; a refused stream is reset with
+`REFUSED_STREAM`; header/body overflows yield `431`/`413`; an over-budget
+response becomes `503`; malformed protocol input emits `GOAWAY`. Responses are
+buffered only (`BodyStream` maps to `501`). Dispatch callbacks execute
+synchronously per connection; separate connections run concurrently, so the
+allocator, app response allocator, and shared app/plugin state must be
+thread-safe. Certificate rotation requires a listener restart. See
+[HTTP/2 support contract](http2_support.md) and
+[ADR-0005](adr_0005_http2_deployment.md). Production support is gated on the
+real-client TLS integration suite in both Debug and ReleaseSafe.
+Automatic 405/`Allow`, named captures, and a route DSL are unsupported.
+
 Native TLS is supported on `x86_64-linux-gnu` through OpenSSL 3.5.10. Set
 `server.Config.tls` to certificate-chain and private-key PEM file paths;
 `serve` loads and validates both before it accepts connections, negotiates only
@@ -456,9 +471,15 @@ The 2026-10-27 rerun on the Ubuntu 24.04.4 host measured five valid edits at
 the reported 2 s target.
 
 The [streaming decision](zoda_plan.md#425-phase-2b-response-streaming-decision--issue-18)
-was buffered-only and is superseded by [ADR-0003](adr_0003_response_streaming.md). The [HTTP/2 decision](zoda_plan.md#426-phase-2c-http2-feasibility--issue-19)
-is HTTP/1.0 and HTTP/1.1 only because pinned `std.http.Server` has no HTTP/2
-server path. The transport tests pin prior-knowledge h2c rejection and lack of
-an h2c upgrade. Zoda differs from Roda in Zig's explicit allocator and slice
-lifetimes, explicit plugin registration and calls, single-cursor routing,
-buffered responses, and no implicit method fallback or runtime template engine.
+was buffered-only and is superseded by [ADR-0003](adr_0003_response_streaming.md).
+The original [HTTP/2 feasibility decision](zoda_plan.md#426-phase-2c-http2-feasibility--issue-19)
+was HTTP/1.0/1.1-only because pinned `std.http.Server` has no HTTP/2 server
+path. That decision is superseded by the separately scoped nghttp2 transport:
+HTTP/1.x remains the default and stable transport, while the opt-in h2-only TLS
+listener is documented in [http2_support.md](http2_support.md) and
+[ADR-0005](adr_0005_http2_deployment.md). The HTTP/1 transport still rejects
+prior-knowledge h2c and ignores `Upgrade: h2c`; cleartext prior-knowledge h2c
+exists only in the separate probe/trusted-hop adapter. Zoda differs from Roda
+in Zig's explicit allocator and slice lifetimes, explicit plugin registration
+and calls, single-cursor routing, buffered responses, and no implicit method
+fallback or runtime template engine.

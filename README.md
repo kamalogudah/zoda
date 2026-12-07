@@ -11,12 +11,13 @@ explicitly. It targets JSON APIs and server-rendered sites.
 
 > **Status:** early development. The router, app dispatch, buffered
 > responses, JSON plugin, embedded HTML templates, and a hardened HTTP/1.1 socket server are
-> implemented and tested. An opt-in experimental HTTP/2 adapter using nghttp2
-> is tested separately; the opt-in bounded TLS listener supports dedicated
-> ALPN `h2` on `x86_64-linux-gnu`, and a one-connection probe supports local
-> h2c testing. HTTP/2 is not part of the default build or stable support
-> contract. The roadmap is in
-> [`zoda_plan.md`](zoda_plan.md).
+> implemented and tested. HTTP/2 is an opt-in production listener on
+> `x86_64-linux-gnu`: a bounded multi-connection TLS listener negotiates ALPN
+> `h2` only, with no HTTP/1.1 fallback. The one-connection probe is a local
+> h2c smoke test, not a production server. HTTP/2 is not part of the default
+> build or stable API, and production support is gated on the real-client TLS
+> integration suite. See [`http2_support.md`](http2_support.md) for the full
+> contract. The roadmap is in [`zoda_plan.md`](zoda_plan.md).
 
 ## Requirements
 
@@ -52,9 +53,10 @@ zig build openssl                                # build pinned OpenSSL provider
 zig build test                                   # unit and acceptance tests
 zig build test-examples                          # compiling ADR §5 API example
 zig build test-hardening -Doptimize=ReleaseSafe  # adversarial HTTP/1.1 tests over real sockets
-zig build test-http2 -Dhttp2=true               # experimental nghttp2 adapter tests
-zig build build-http2-probe -Dhttp2=true        # experimental one-connection server
-zig build http2-server -Dhttp2=true -- cert.pem key.pem 18443 # bounded h2 TLS listener
+zig build test-http2 -Dhttp2=true                # opt-in nghttp2 adapter + real-TLS runtime tests
+zig build build-http2-probe -Dhttp2=true         # local one-connection h2c smoke-test probe
+zig build build-http2-server -Dhttp2=true        # bounded multi-connection h2 TLS listener
+zig build http2-server -Dhttp2=true -- cert.pem key.pem 18443 # run the production listener
 zig build test-load -Doptimize=ReleaseSafe       # 60-second load and overload measurement
 zig fmt --check build.zig src examples           # formatting gate used by CI
 ./zig-out/bin/zoda                               # run the demo
@@ -80,6 +82,59 @@ write access or secrets). `.github/dependabot.yml` opens weekly update PRs for
 the pins; review the upstream diff before merging. To bump manually, resolve
 the new tag with `gh api repos/<owner>/<repo>/tags` and replace both the SHA
 and the version comment.
+
+## HTTP/2
+
+HTTP/2 is an opt-in, production-supported listener on the primary
+`x86_64-linux-gnu` target. It uses nghttp2 commit
+`5c7df8fa815ac1004d9ecb9d1f7595c4d37f46e1` (1.68.1, MIT license), fetched
+lazily only with `-Dhttp2=true`. The normal build does not fetch or link it.
+The opt-in build compiles the pinned nghttp2 and OpenSSL sources and requires
+Zig `0.17.1`, a C compiler, `make`, and Perl.
+
+The production entrypoint is `http2_transport.serveTls` in the separate
+`zoda-http2` module. It serves a caller-owned listener, validates the
+certificate chain and key before accepting, negotiates ALPN `h2` only, and has
+no HTTP/1.1 fallback or shared-port ALPN routing. Requests and responses are
+buffered; `Response.BodyStream` returns `501`. See
+[`http2_support.md`](http2_support.md) for the API, defaults, request/response
+conversion, limits, deadlines, shutdown, TLS topology, and unsupported
+features.
+
+Run the production example:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout key.pem -out cert.pem -days 1 \
+  -subj /CN=localhost -addext subjectAltName=DNS:localhost
+
+zig build http2-server -Dhttp2=true -- cert.pem key.pem 18443
+curl --http2 --cacert cert.pem https://localhost:18443/
+h2load -n 128 -c 8 -m 16 https://localhost:18443/
+```
+
+The one-connection probe is only a local smoke test (h2c by default, with an
+optional one-connection TLS mode) and is never a production deployment:
+
+```sh
+zig build http2-probe -Dhttp2=true -- 18972
+curl --http2-prior-knowledge http://127.0.0.1:18972/
+```
+
+Production support is gated on the real-runtime integration suite passing for
+the merge commit:
+
+```sh
+zig build test-http2 -Dhttp2=true --summary all
+zig build build-http2-probe build-http2-server -Dhttp2=true --summary all
+python3 tests/http2_real_client.py ./zig-out/bin/zoda-http2-server ./zig-out/bin/zoda-http2-probe
+zig build build-http2-probe build-http2-server -Dhttp2=true -Doptimize=ReleaseSafe --summary all
+python3 tests/http2_real_client.py ./zig-out/bin/zoda-http2-server ./zig-out/bin/zoda-http2-probe
+```
+
+CI runs these in `.github/workflows/ci.yml`. The exact commands and the current
+advisory review are recorded in
+[`http2_support.md` §8](http2_support.md#8-verification-evidence).
 
 ## Development loop
 
