@@ -82,7 +82,7 @@ pub fn build(b: *std.Build) void {
         });
         http2_mod.link_libc = true;
         http2_mod.addIncludePath(b.path("src/nghttp2_version"));
-        http2_mod.addIncludePath(nghttp2_dep.path("nghttp2-534b74b72524e962c18c7146470914632ca7eb2d/lib/includes"));
+        http2_mod.addIncludePath(nghttp2_dep.path("nghttp2-5c7df8fa815ac1004d9ecb9d1f7595c4d37f46e1/lib/includes"));
         http2_mod.addCSourceFile(.{ .file = b.path("src/http2_nghttp2.c"), .flags = &.{} });
         http2_mod.addCSourceFile(.{ .file = b.path("src/http2_tls_openssl.c"), .flags = &.{} });
         http2_mod.addIncludePath(openssl_output.path(b, "source/include"));
@@ -100,7 +100,7 @@ pub fn build(b: *std.Build) void {
         else
             &.{ "-DBUILDING_NGHTTP2", "-DNGHTTP2_STATICLIB" };
         http2_mod.addCSourceFiles(.{
-            .root = nghttp2_dep.path("nghttp2-534b74b72524e962c18c7146470914632ca7eb2d/lib"),
+            .root = nghttp2_dep.path("nghttp2-5c7df8fa815ac1004d9ecb9d1f7595c4d37f46e1/lib"),
             .files = &.{
                 "nghttp2_pq.c",         "nghttp2_map.c",             "nghttp2_queue.c",         "nghttp2_frame.c",
                 "nghttp2_buf.c",        "nghttp2_stream.c",          "nghttp2_outbound_item.c", "nghttp2_session.c",

@@ -37,8 +37,8 @@
             .hash = "N-V-__8AAEdG1gdQDJqLxoGTwVdqBZfj7gE3HMaQXfuLzhyX",
         },
         .nghttp2 = .{
-            .url = "https://github.com/nghttp2/nghttp2/archive/534b74b72524e962c18c7146470914632ca7eb2d.tar.gz",
-            .hash = "N-V-__8AALVKVgA4Oqi8X-xkP7HDKLUlpKn8i_yzavFifn0W",
+            .url = "https://github.com/nghttp2/nghttp2/archive/5c7df8fa815ac1004d9ecb9d1f7595c4d37f46e1.tar.gz",
+            .hash = "N-V-__8AAHFQVgBhLrNKt3oni7RohxjsZw5rjtE1fOyEWx-l",
             .lazy = true,
         },
         // See `zig fetch --save <url>` for a command-line interface for adding dependencies.

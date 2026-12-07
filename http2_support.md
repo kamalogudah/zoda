@@ -3,7 +3,7 @@
 **Status:** Experimental opt-in production listener available on the primary target
 **Scope:** Add HTTP/2 as an additional Zoda server transport while retaining the existing HTTP/1.x transport.  
 **Protocol implementation:** [nghttp2](https://nghttp2.org/) through a narrow C adapter
-**Dependency:** nghttp2 commit `534b74b72524e962c18c7146470914632ca7eb2d`, archive hash `N-V-__8AALVKVgA4Oqi8X-xkP7HDKLUlpKn8i_yzavFifn0W` (lazy, opt-in)
+**Dependency:** nghttp2 commit `5c7df8fa815ac1004d9ecb9d1f7595c4d37f46e1`, archive hash `N-V-__8AAHFQVgBhLrNKt3oni7RohxjsZw5rjtE1fOyEWx-l` (1.68.1; lazy, opt-in)
 
 ## Goal
 
@@ -71,6 +71,36 @@ connections during listener shutdown. The HTTP/1 production listener remains
 independently available and negotiates `http/1.1` only. Neither listener
 provides shared-port ALPN routing.
 
+#### Deadline and shutdown contract
+
+`ServerConfig` has independent 10-second TLS handshake, 10-second initial
+preface, 60-second frame-read, 10-second response-write, 30-second idle, and
+10-second shutdown-grace defaults. These are HTTP/2-specific and do not inherit
+HTTP/1 settings. The OpenSSL adapter switches accepted descriptors to
+nonblocking mode and drives `SSL_accept`, `SSL_read`, and `SSL_write` through
+`poll(2)` against `CLOCK_MONOTONIC` absolute deadlines. WANT_READ/WANT_WRITE
+are handled in either direction; a response flush, including partial writes,
+shares one total write deadline. The initial preface deadline is absolute, and
+the frame deadline starts on the first byte and remains fixed through the
+frame payload. Idle time measures silence between received TLS application
+data; whichever of idle or current-frame deadline expires first closes the
+connection. A slow-drip frame therefore cannot refresh its frame budget.
+
+On listener cancellation, admission stops. Existing connections continue to
+serve accepted streams during the grace interval. After grace, the registry
+calls `shutdown(2)` on sockets and cancels/joins the connection task group.
+The server does not currently send GOAWAY; streams still in progress at forced
+shutdown are interrupted. Clients must treat those streams as interrupted and
+retry only when safe. The task group is joined before TLS context teardown and
+the active-connection count is asserted back at zero.
+
+`App.dispatch` executes synchronously on a connection worker. Closing its
+socket cannot preempt a handler already running. Shutdown waits for transport
+workers, but the grace duration is not a hard upper bound if application code
+does not return. There is no cooperative handler-cancellation API, and Zoda
+makes no claim of hard handler cancellation. HTTP/1 deadline and shutdown
+behavior remain separate and unchanged.
+
 The upstream HTTP/2 core is transport-neutral and its documented TLS support is
 provided by an external adapter. HTTP/2 over TLS requires a TLS endpoint that
 negotiates ALPN `h2`. HTTP/1.1 and HTTP/2 on the same public TLS port therefore
@@ -84,8 +114,9 @@ per protocol**. `http2_transport.serveTls` serves the h2-only listener and the
 existing `server.serve` remains HTTP/1.1-only. There is no shared-port ALPN
 dispatcher. Clients offering no ALPN or only unsupported protocols are closed
 without falling back to HTTP/1.1. The h2 listener's `ServerConfig.max_connections`
-bounds concurrent sockets; `io_timeout` bounds blocking TLS I/O, and shutdown
-waits for the grace interval before shutting down active sockets. TLS material
+bounds concurrent sockets; the phase-specific budgets above bound TLS and
+protocol I/O, and shutdown waits for the grace interval before shutting down
+active sockets. TLS material
 is validated before accept; rotation requires listener restart.
 
 A TLS-terminating proxy may still be used, with the origin protocol explicitly
@@ -124,7 +155,116 @@ session per connection. Streams are multiplexed and independently bounded, but
 dispatch callbacks execute synchronously in the connection's nghttp2 event
 loop; separate connections may be served concurrently by the caller runtime.
 Rapid-reset rate limits, a concurrent-stream cap, per-stream header/body
-limits, and an aggregate buffered-body cap are configured.
+limits, and an aggregate buffered-body cap are configured. The adapter also
+limits retained response bodies to 4 MiB per connection by default; exceeding
+that budget produces a bounded 503 response. This prevents completed responses
+on flow-control-stalled streams from accumulating without bound. Response
+bodies are released on stream close/cancel.
+
+### HTTP/2 resource/security bounds (#117)
+
+`ServerConfig.max_connections` (default 128) bounds admitted TLS sessions per
+listener. `ProcessLimits.active_connections` (default 128) and the other
+`ProcessLimits` fields enforce shared process-wide limits for that listener.
+When a process runs multiple HTTP/2 listeners, pass the same initialized
+`ProcessBudget` to each `ServerConfig.process_budget`; keep that budget and its
+`ProcessStats` alive until all listeners have stopped. Without a shared budget,
+each listener has an independently bounded budget.
+`Limits.max_concurrent_streams` (64) bounds streams per connection;
+`request.max_body_bytes` (1 MiB) and `max_connection_body_bytes` (4 MiB) bound
+request bodies; `request.max_headers` (100) and `request.header_bytes` (32 KiB)
+bound each stream's decoded header storage; `max_response_bytes` (4 MiB) bounds
+response bodies awaiting nghttp2 transmission per connection. The defaults
+therefore cap retained request bodies, response bodies, and decoded header
+storage to 64 MiB each across a shared budget, with at most 4096 active streams
+and 128 active connections. Per-connection caps remain stricter where
+applicable. The adapter holds additional bounded allocator metadata, decoded
+request copies while dispatch runs, and nghttp2/OpenSSL session state; the byte
+counters specifically cover retained HTTP fields and bodies, not application
+allocations. `ProcessStats.snapshot()` provides a thread-safe snapshot of active
+connections/streams, retained byte counts, stream resets, and budget rejections;
+`Adapter.sessionStats()` (backed by `zoda_http2_session_get_stats`) exposes the
+same retained-byte and reset/rejection counters for one connection. The generic
+reader/writer adapter additionally caps each drained output batch at the
+connection response-body budget plus its stream header budget and 1 MiB of
+frame/control overhead. Exceeding that cap fails the connection. This temporary
+output copy is additional memory outside retained-body counters and must be
+included when sizing the process memory envelope.
+
+Rejections act at the narrowest appropriate scope. A stream refused by the
+process-wide stream budget is reset with `REFUSED_STREAM` while the connection
+keeps serving its other streams; it is not torn down. Per-stream header/body
+overflows yield 431/413 on that stream only. A response that cannot fit the
+retained-response budgets is replaced by a clean headerless 503 (never a stale
+status/headers with a truncated body), and the budgets reserved for the dropped
+response are released immediately. Connection-wide protocol errors (malformed
+frames, CONTINUATION floods, reset-rate exhaustion) emit GOAWAY and terminate
+only that connection. Every rejection, reset, cancellation, and teardown path
+returns the active connection/stream/byte counters to baseline; cumulative
+reset/rejection counters only increase.
+
+The pinned revision is nghttp2 `5c7df8fa815ac1004d9ecb9d1f7595c4d37f46e1`
+(version 1.68.1). This is the upstream fix commit for **CVE-2026-27135 /
+GHSA-6933-cjhr-5qg6**; the previous 1.68.0 pin was in its affected range
+(`<= 1.68.0`). The advisory describes an assertion failure after session
+termination followed by a malformed frame and has no workaround, so rate limits
+are not a substitute for the patched dependency.
+
+Related upstream advisories reviewed: CVE-2023-44487 / GHSA-vx74-f528-fxqg
+(fixed in 1.57.0), CVE-2024-28182 / GHSA-x6x3-gv8h-m57q (fixed in 1.61.0),
+and CVE-2023-35945 / GHSA-6pcr-v3hg-752p (fixed in 1.55.1). The current pin is
+newer than each fixed version. Zoda explicitly sets max concurrent streams, maximum header
+list size, maximum CONTINUATION count (8), stream-reset and glitch rate limits,
+plus adapter-side per-stream, connection-local, and shared process-wide
+body/header/response limits. nghttp2 is additionally configured with a 32-frame
+outbound ACK cap, 16 settings entries per frame, a send-header-block cap equal
+to the configured header byte limit, and a 4 KiB deflate dynamic table.
+Rapid-reset mitigation relies on nghttp2's configured stream-reset rate limiter
+and Zoda's concurrency cap; CVE-2023-44487 is not considered mitigated merely
+by the version number or defaults. The pinned source's rate-limit options are
+reviewed in `nghttp2_option.c` and the session frame handling in
+`nghttp2_session.c`; update the immutable pin and repeat this review whenever
+upstream security advisories affect nghttp2. HTTP/1 limits and runtime are
+independent and unchanged.
+
+### Adversarial verification (#117)
+
+The adapter is exercised with raw HTTP/2 frames (not only library defaults) in
+`zig build test-http2 -Dhttp2=true`, and over real TLS with curl/h2load/OpenSSL in
+`tests/http2_real_client.py`. Covered behaviors:
+
+- **Rapid reset / reset bursts:** a configured low reset-rate burst emits GOAWAY
+  after the token bucket drains, and active counters recover (CVE-2023-44487).
+- **Stream flood / process stream budget:** a refused stream is reset with
+  `REFUSED_STREAM` while the connection continues serving other streams.
+- **Oversized headers / body:** per-stream overflows yield 431 / 413 and release
+  their retained bytes.
+- **Aggregate request-body exhaustion across streams:** only the streams that
+  exceed the connection/process body budget are rejected; earlier streams succeed.
+- **Aggregate response-body exhaustion:** an over-budget response becomes a clean
+  503 and releases its reservation.
+- **Excessive CONTINUATION frames:** more than the configured cap fails the
+  connection (CVE-2024-28182) and recovers accounting.
+- **Peer GOAWAY:** admitted streams finish; accounting recovers.
+- **Malformed frames:** a connection error emits GOAWAY and recovers accounting.
+- **Output backpressure:** a TLS client that stops reading is closed on the
+  response-write deadline rather than retaining/flushing an unbounded response.
+- **Allocation failure:** induced Zig allocator failures across init/dispatch are
+  handled without leaks (C `malloc`/`realloc` failure paths release their budget
+  reservations and fail the narrowest scope).
+- **Accounting recovery:** after every rejection/error/cancellation path the
+  active connection/stream/byte counters return to zero and the testing allocator
+  reports no leaks.
+- **Bounded memory / overload:** sustained multiplexed h2load load stays within a
+  calculable RSS envelope and the listener keeps serving; over-limit connections
+  are shed deterministically and slots recover.
+
+The process-wide budget is the authoritative worst-case bound: with a shared
+`ProcessBudget`, retained request bodies, response bodies, and decoded headers are
+each capped at the configured `ProcessLimits` (64 MiB defaults) regardless of how
+many connections or listeners exist. Without a shared budget, multiply the
+per-listener envelope by the number of listeners. Add the transient drained-output
+copy, nghttp2/OpenSSL session state, and allocator metadata when sizing RSS.
 
 Before adding the dependency:
 

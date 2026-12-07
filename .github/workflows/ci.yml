@@ -55,6 +55,10 @@ jobs:
         run: |
           zig build test-http2 build-http2-probe build-http2-server -Dhttp2=true --summary all
           python3 tests/http2_real_client.py ./zig-out/bin/zoda-http2-server ./zig-out/bin/zoda-http2-probe
+      - name: HTTP/2 runtime boundary checks (ReleaseSafe)
+        run: |
+          zig build build-http2-probe build-http2-server -Dhttp2=true -Doptimize=ReleaseSafe --summary all
+          python3 tests/http2_real_client.py ./zig-out/bin/zoda-http2-server ./zig-out/bin/zoda-http2-probe
       - name: Compile public API example
         run: zig build test-examples
       - name: Adversarial HTTP/1.1 suite (ReleaseSafe)

@@ -58,21 +58,46 @@ supported upstream through 2030-04-08.
 
 HTTP/2 is an opt-in experimental build on `x86_64-linux-gnu`:
 `zig build test-http2 -Dhttp2=true`. It uses nghttp2 commit
-`534b74b72524e962c18c7146470914632ca7eb2d` with Zig package hash
-`N-V-__8AALVKVgA4Oqi8X-xkP7HDKLUlpKn8i_yzavFifn0W`. The dependency is lazy;
+`5c7df8fa815ac1004d9ecb9d1f7595c4d37f46e1` (nghttp2 1.68.1) with Zig package hash
+`N-V-__8AAHFQVgBhLrNKt3oni7RohxjsZw5rjtE1fOyEWx-l`. The dependency is lazy;
 the normal HTTP/1 build does not fetch or link it. The opt-in build compiles the
 pinned nghttp2 protocol sources and OpenSSL sources and requires the same C
 build prerequisites. The adapter and probe are not currently covered on other
 targets.
 
-The probe has cleartext prior-knowledge h2c for local testing and a dedicated
-TLS listener negotiating ALPN `h2`. It serves one connection only; it does not
-provide a production accept loop, socket deadlines, or `http/1.1` ALPN fallback.
-Use an explicit TLS/ALPN front end or separate listeners for public deployment.
+The one-connection probe supports cleartext prior-knowledge h2c for local
+adapter checks. Production runtime coverage uses `examples/http2_server.zig`,
+the bounded TLS listener negotiating ALPN `h2`; there is no HTTP/1.1 fallback.
 Buffered responses only are supported; streamed Zoda responses receive 501.
-nghttp2 multiplexes streams, but callbacks dispatch synchronously within each
-connection. The app and response allocator must still be safe across concurrent
-connections served by the hosting runtime.
+Callbacks dispatch synchronously within a connection and separate connections
+run concurrently. The app and response allocator must be safe across connections.
+
+Resource use is bounded at per-stream, per-connection, and process-wide scopes
+(`http2_transport.Limits` and `ProcessLimits`/`ProcessBudget`); share one
+`ProcessBudget` across listeners for a single process-wide envelope. Rapid-reset,
+CONTINUATION-flood, oversized header/body, aggregate-exhaustion, backpressure,
+allocation-failure, and accounting-recovery behavior are covered by the adapter
+tests and the real-client suite. The memory envelope, narrowest-scope rejection
+contract, and the nghttp2 advisory review are recorded in `http2_support.md`
+(#117). HTTP/1 resource behavior is independent and unchanged.
+
+To reproduce the real-client integration suite with the pinned compiler from
+the repository root, install `curl`, `openssl`, and `nghttp2-client` (provides
+`h2load`), then run:
+
+```sh
+zig build build-http2-probe build-http2-server -Dhttp2=true
+python3 tests/http2_real_client.py ./zig-out/bin/zoda-http2-server ./zig-out/bin/zoda-http2-probe
+zig build build-http2-probe build-http2-server -Dhttp2=true -Doptimize=ReleaseSafe
+python3 tests/http2_real_client.py ./zig-out/bin/zoda-http2-server ./zig-out/bin/zoda-http2-probe
+```
+
+The harness uses the production TLS server for ALPN, connection admission,
+recovery, multiplexing (`h2load -c 1 -m 16`), and simultaneous TCP clients
+(`h2load -c 8 -m 1`). It uses the one-connection h2c probe only for the
+adapter-specific cleartext checks. CI records client versions and runs both
+optimization modes; the suite gives an actionable prerequisite message when
+`h2load` is missing.
 
 **Static-file confinement** (`zoda.static`, ADR-0001 §4.2.11) requires Linux
 5.6 or later for `openat2(2)` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |

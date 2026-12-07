@@ -5,6 +5,11 @@
 #include <openssl/ssl.h>
 #include <stdint.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <time.h>
 
 static int select_h2_alpn(SSL *ssl, const unsigned char **out,
                           unsigned char *out_len, const unsigned char *in,
@@ -15,9 +20,59 @@ static int select_h2_alpn(SSL *ssl, const unsigned char **out,
   return SSL_TLSEXT_ERR_NOACK;
 }
 
-static int tls_write_all(SSL *ssl, const uint8_t *bytes, size_t len) {
+static uint64_t monotonic_ns(void) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+  return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
+
+static uint64_t deadline_after(uint64_t timeout_ns);
+
+static int wait_ssl(SSL *ssl, int fd, int writing, uint8_t *buffer,
+                    size_t length, uint64_t deadline) {
+  for (;;) {
+    const int count = writing == 2
+        ? SSL_accept(ssl)
+        : (writing
+        ? SSL_write(ssl, buffer, (int)(length > INT32_MAX ? INT32_MAX : length))
+        : SSL_read(ssl, buffer, (int)(length > INT32_MAX ? INT32_MAX : length)));
+    if ((writing == 2 && count == 1) || (writing != 2 && count > 0)) return count;
+    const int ssl_error = SSL_get_error(ssl, count);
+    if (writing == 0 && ssl_error == SSL_ERROR_ZERO_RETURN) return 0;
+    short events;
+    if (ssl_error == SSL_ERROR_WANT_READ) events = POLLIN;
+    else if (ssl_error == SSL_ERROR_WANT_WRITE) events = POLLOUT;
+    else return -1;
+
+    for (;;) {
+      const uint64_t now = monotonic_ns();
+      if (now == 0 || now >= deadline) return -1;
+      const uint64_t remaining = deadline - now;
+      const uint64_t ms = remaining / UINT64_C(1000000) +
+                          (remaining % UINT64_C(1000000) != 0);
+      struct pollfd descriptor = {.fd = fd, .events = events};
+      const int ready = poll(&descriptor, 1, ms > INT_MAX ? INT_MAX : (int)ms);
+      if (ready > 0) break;
+      if (ready == 0 || errno != EINTR) return -1;
+    }
+  }
+}
+
+static int tls_read_deadline(SSL *ssl, int fd, uint8_t *buffer, size_t length,
+                             uint64_t deadline) {
+  return wait_ssl(ssl, fd, 0, buffer, length, deadline);
+}
+
+static uint64_t deadline_after(uint64_t timeout_ns) {
+  const uint64_t now = monotonic_ns();
+  if (now == 0) return 0;
+  return UINT64_MAX - now < timeout_ns ? UINT64_MAX : now + timeout_ns;
+}
+
+static int tls_write_all(SSL *ssl, int fd, const uint8_t *bytes, size_t len,
+                         uint64_t deadline) {
   while (len > 0) {
-    int n = SSL_write(ssl, bytes, (int)(len > INT32_MAX ? INT32_MAX : len));
+    int n = wait_ssl(ssl, fd, 1, (uint8_t *)bytes, len, deadline);
     if (n <= 0) return -1;
     bytes += (size_t)n;
     len -= (size_t)n;
@@ -25,13 +80,16 @@ static int tls_write_all(SSL *ssl, const uint8_t *bytes, size_t len) {
   return 0;
 }
 
-static int flush_nghttp2(zoda_http2_session *session, SSL *ssl) {
+static int flush_nghttp2(zoda_http2_session *session, SSL *ssl, int fd,
+                         uint64_t write_timeout_ns) {
+  const uint64_t deadline = deadline_after(write_timeout_ns);
+  if (deadline == 0) return -1;
   for (;;) {
     const uint8_t *bytes = NULL;
     ptrdiff_t len = zoda_http2_session_next_output(session, &bytes);
     if (len < 0) return -1;
     if (len == 0) return 0;
-    if (tls_write_all(ssl, bytes, (size_t)len) != 0) return -1;
+    if (tls_write_all(ssl, fd, bytes, (size_t)len, deadline) != 0) return -1;
   }
 }
 
@@ -61,34 +119,105 @@ int zoda_http2_serve_tls(zoda_http2_tls_context *shared_tls_context,
                         int socket_fd, void *context,
                         zoda_http2_dispatch_fn dispatch,
                          size_t max_concurrent_streams, size_t max_headers,
-                         size_t max_header_bytes, size_t max_body_bytes,
-                         size_t max_connection_body_bytes,
-                         uint64_t reset_burst, uint64_t reset_rate) {
+                          size_t max_header_bytes, size_t max_body_bytes,
+                          size_t max_connection_body_bytes,
+                          size_t max_response_bytes,
+                          size_t max_process_streams,
+                          size_t max_process_body_bytes,
+                          size_t max_process_response_bytes,
+                          size_t max_process_header_bytes,
+                          zoda_http2_budget_fn budget, void *budget_context,
+                          uint64_t reset_burst, uint64_t reset_rate,
+                          uint64_t handshake_timeout_ns,
+                          uint64_t initial_connection_timeout_ns,
+                          uint64_t frame_read_timeout_ns,
+                          uint64_t response_write_timeout_ns,
+                          uint64_t idle_timeout_ns) {
   int result = -1;
   SSL_CTX *tls_context = (SSL_CTX *)shared_tls_context;
   SSL *tls = NULL;
   zoda_http2_session *session = NULL;
+  int restore_flags = 0;
+  const int old_flags = fcntl(socket_fd, F_GETFL, 0);
+  if (old_flags < 0 || fcntl(socket_fd, F_SETFL, old_flags | O_NONBLOCK) < 0)
+    goto done;
+  restore_flags = 1;
 
   tls = SSL_new(tls_context);
-  if (!tls || SSL_set_fd(tls, socket_fd) != 1 || SSL_accept(tls) != 1) goto done;
+  if (!tls || SSL_set_fd(tls, socket_fd) != 1) goto done;
+  {
+    const uint64_t start = monotonic_ns();
+    if (start == 0 || wait_ssl(tls, socket_fd, 2, NULL, 0,
+        UINT64_MAX - start < handshake_timeout_ns ? UINT64_MAX : start + handshake_timeout_ns) < 0)
+      goto done;
+  }
   const unsigned char *selected_alpn = NULL;
   unsigned int selected_alpn_len = 0;
   SSL_get0_alpn_selected(tls, &selected_alpn, &selected_alpn_len);
   if (selected_alpn_len != 2 || memcmp(selected_alpn, "h2", 2) != 0) goto done;
 
   session = zoda_http2_session_new(context, dispatch, max_concurrent_streams,
-                                   max_headers, max_header_bytes,
-                                   max_body_bytes, max_connection_body_bytes,
+                                    max_headers, max_header_bytes,
+                                    max_body_bytes, max_connection_body_bytes,
+                                    max_response_bytes,
+                                    max_process_streams, max_process_body_bytes,
+                                    max_process_response_bytes, max_process_header_bytes,
+                                    budget, budget_context,
                                    reset_burst, reset_rate);
-  if (!session || flush_nghttp2(session, tls) != 0) goto done;
+  if (!session || flush_nghttp2(session, tls, socket_fd, response_write_timeout_ns) != 0) goto done;
 
   uint8_t buffer[16 * 1024];
+  size_t preface_bytes = 0;
+  const uint64_t initial_deadline = deadline_after(initial_connection_timeout_ns);
+  uint64_t idle_deadline = deadline_after(idle_timeout_ns);
+  uint64_t frame_deadline = 0;
+  size_t frame_header_bytes = 0;
+  size_t frame_payload_remaining = 0;
+  uint8_t frame_header[9];
   for (;;) {
-    int n = SSL_read(tls, buffer, sizeof(buffer));
+    uint64_t deadline = preface_bytes < 24 ? initial_deadline : idle_deadline;
+    if (preface_bytes >= 24 && frame_deadline != 0 && frame_deadline < deadline)
+      deadline = frame_deadline;
+    int n = tls_read_deadline(tls, socket_fd, buffer, sizeof(buffer), deadline);
     if (n <= 0) {
       int error = SSL_get_error(tls, n);
       if (error == SSL_ERROR_ZERO_RETURN) result = 0;
       break;
+    }
+    size_t cursor = 0;
+    if (preface_bytes < 24) {
+      const size_t consumed = (size_t)n < 24 - preface_bytes ? (size_t)n : 24 - preface_bytes;
+      preface_bytes += consumed;
+      cursor += consumed;
+      if (preface_bytes == 24) frame_deadline = deadline_after(frame_read_timeout_ns);
+    }
+    idle_deadline = deadline_after(idle_timeout_ns);
+    while (cursor < (size_t)n && preface_bytes >= 24) {
+      if (frame_header_bytes == 0 && frame_payload_remaining == 0)
+        frame_deadline = deadline_after(frame_read_timeout_ns);
+      if (frame_header_bytes < sizeof(frame_header)) {
+        const size_t copied = (size_t)n - cursor < sizeof(frame_header) - frame_header_bytes
+            ? (size_t)n - cursor : sizeof(frame_header) - frame_header_bytes;
+        memcpy(frame_header + frame_header_bytes, buffer + cursor, copied);
+        frame_header_bytes += copied;
+        cursor += copied;
+        if (frame_header_bytes < sizeof(frame_header)) continue;
+        frame_payload_remaining = ((size_t)frame_header[0] << 16) |
+                                  ((size_t)frame_header[1] << 8) | frame_header[2];
+        if (frame_payload_remaining == 0) {
+          frame_header_bytes = 0;
+          frame_deadline = 0;
+          continue;
+        }
+      }
+      const size_t consumed = (size_t)n - cursor < frame_payload_remaining
+          ? (size_t)n - cursor : frame_payload_remaining;
+      frame_payload_remaining -= consumed;
+      cursor += consumed;
+      if (frame_payload_remaining == 0) {
+        frame_header_bytes = 0;
+        frame_deadline = 0;
+      }
     }
 
     size_t offset = 0;
@@ -99,15 +228,16 @@ int zoda_http2_serve_tls(zoda_http2_tls_context *shared_tls_context,
         goto done;
       offset += consumed;
     }
-    if (flush_nghttp2(session, tls) != 0) goto done;
+    if (flush_nghttp2(session, tls, socket_fd, response_write_timeout_ns) != 0) goto done;
   }
 
 done:
   if (session) zoda_http2_session_del(session);
   if (tls) {
-    (void)SSL_shutdown(tls);
+    /* Do not run SSL_shutdown here: it can wait for an unbounded peer alert. */
     SSL_free(tls);
   }
+  if (restore_flags) (void)fcntl(socket_fd, F_SETFL, old_flags);
   ERR_clear_error();
   return result;
 }

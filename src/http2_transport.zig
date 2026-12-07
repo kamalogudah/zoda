@@ -46,10 +46,26 @@ extern "c" fn zoda_http2_session_new(
     max_header_bytes: usize,
     max_body_bytes: usize,
     max_connection_body_bytes: usize,
+    max_response_bytes: usize,
+    max_process_streams: usize,
+    max_process_body_bytes: usize,
+    max_process_response_bytes: usize,
+    max_process_header_bytes: usize,
+    budget: BudgetFn,
+    budget_context: ?*anyopaque,
     reset_burst: u64,
     reset_rate: u64,
 ) ?*CSession;
 extern "c" fn zoda_http2_session_del(session: ?*CSession) void;
+const CSessionStats = extern struct {
+    active_streams: usize,
+    active_request_body_bytes: usize,
+    active_response_body_bytes: usize,
+    active_header_bytes: usize,
+    resets: usize,
+    limit_rejections: usize,
+};
+extern "c" fn zoda_http2_session_get_stats(session: *const CSession, stats: *CSessionStats) void;
 extern "c" fn zoda_http2_session_feed(
     session: *CSession,
     data: [*]const u8,
@@ -76,16 +92,121 @@ extern "c" fn zoda_http2_serve_tls(
     max_header_bytes: usize,
     max_body_bytes: usize,
     max_connection_body_bytes: usize,
+    max_response_bytes: usize,
+    max_process_streams: usize,
+    max_process_body_bytes: usize,
+    max_process_response_bytes: usize,
+    max_process_header_bytes: usize,
+    budget: BudgetFn,
+    budget_context: ?*anyopaque,
     reset_burst: u64,
     reset_rate: u64,
+    handshake_timeout_ns: u64,
+    initial_connection_timeout_ns: u64,
+    frame_read_timeout_ns: u64,
+    response_write_timeout_ns: u64,
+    idle_timeout_ns: u64,
 ) c_int;
+
+const BudgetFn = *const fn (?*anyopaque, c_uint, usize, c_int) callconv(.c) c_int;
+
+pub const ProcessStats = struct {
+    active_connections: std.atomic.Value(usize) = .init(0),
+    active_streams: std.atomic.Value(usize) = .init(0),
+    request_body_bytes: std.atomic.Value(usize) = .init(0),
+    response_body_bytes: std.atomic.Value(usize) = .init(0),
+    header_bytes: std.atomic.Value(usize) = .init(0),
+    resets: std.atomic.Value(usize) = .init(0),
+    limit_rejections: std.atomic.Value(usize) = .init(0),
+
+    pub fn snapshot(self: *const ProcessStats) ProcessStatsSnapshot {
+        return .{ .active_connections = self.active_connections.load(.acquire), .active_streams = self.active_streams.load(.acquire), .request_body_bytes = self.request_body_bytes.load(.acquire), .response_body_bytes = self.response_body_bytes.load(.acquire), .header_bytes = self.header_bytes.load(.acquire), .resets = self.resets.load(.acquire), .limit_rejections = self.limit_rejections.load(.acquire) };
+    }
+};
+
+pub const ProcessStatsSnapshot = struct {
+    active_connections: usize,
+    active_streams: usize,
+    request_body_bytes: usize,
+    response_body_bytes: usize,
+    header_bytes: usize,
+    resets: usize,
+    limit_rejections: usize,
+};
+
+pub const ProcessBudget = struct {
+    limits: ProcessLimits,
+    stats: *ProcessStats,
+
+    pub fn init(limits: ProcessLimits, stats: *ProcessStats) ProcessBudget {
+        return .{ .limits = limits, .stats = stats };
+    }
+
+    fn reserve(counter: *std.atomic.Value(usize), max: usize, amount: usize, acquiring: bool) bool {
+        var value = counter.load(.acquire);
+        if (!acquiring) {
+            while (true) {
+                if (amount > value) return false;
+                const next = value - amount;
+                if (counter.cmpxchgWeak(value, next, .acq_rel, .acquire)) |observed| value = observed else return true;
+            }
+        }
+        while (value <= max and amount <= max - value) {
+            if (counter.cmpxchgWeak(value, value + amount, .acq_rel, .acquire)) |observed| value = observed else return true;
+        }
+        return false;
+    }
+
+    fn callback(raw: ?*anyopaque, kind: c_uint, amount: usize, reserve_budget: c_int) callconv(.c) c_int {
+        const self: *ProcessBudget = @ptrCast(@alignCast(raw.?));
+        const acquiring = reserve_budget != 0;
+        const ok = switch (kind) {
+            0 => reserve(&self.stats.active_streams, self.limits.active_streams, amount, acquiring),
+            1 => reserve(&self.stats.request_body_bytes, self.limits.request_body_bytes, amount, acquiring),
+            2 => reserve(&self.stats.response_body_bytes, self.limits.response_body_bytes, amount, acquiring),
+            3 => reserve(&self.stats.header_bytes, self.limits.header_bytes, amount, acquiring),
+            4 => blk: {
+                if (acquiring) _ = self.stats.resets.fetchAdd(amount, .monotonic);
+                break :blk true;
+            },
+            5 => reserve(&self.stats.active_connections, self.limits.active_connections, amount, acquiring),
+            6 => blk: {
+                if (acquiring) _ = self.stats.limit_rejections.fetchAdd(amount, .monotonic);
+                break :blk true;
+            },
+            else => false,
+        };
+        return @intFromBool(ok);
+    }
+};
+
+pub const ProcessLimits = struct {
+    active_connections: usize = 128,
+    active_streams: usize = 4096,
+    request_body_bytes: usize = 64 * 1024 * 1024,
+    response_body_bytes: usize = 64 * 1024 * 1024,
+    header_bytes: usize = 64 * 1024 * 1024,
+};
 
 /// Production h2-only TLS listener settings. It bounds simultaneous accepted
 /// sockets; the nghttp2 per-connection limits are supplied separately.
 pub const ServerConfig = struct {
     limits: Limits = .default,
     max_connections: usize = 128,
-    io_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(10), .clock = .awake },
+    process_limits: ProcessLimits = .{},
+    /// Share this budget across listener instances for process-wide limits.
+    process_budget: ?*ProcessBudget = null,
+    /// Absolute CLOCK_MONOTONIC deadline for the TLS handshake.
+    handshake_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(10), .clock = .awake },
+    /// Absolute deadline for receiving the 24-byte client connection preface.
+    initial_connection_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(10), .clock = .awake },
+    /// Absolute deadline from the first byte of an HTTP/2 frame through payload.
+    frame_read_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(60), .clock = .awake },
+    /// One absolute deadline for a complete nghttp2 output flush.
+    response_write_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(10), .clock = .awake },
+    /// Maximum silence between inbound TLS application-data reads.
+    idle_timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(30), .clock = .awake },
+    /// Existing streams may run during grace; remaining sockets are force-closed.
     shutdown_grace_period: Io.Clock.Duration = .{ .raw = .fromSeconds(10), .clock = .awake },
     stats: ?*ServerStats = null,
 };
@@ -95,6 +216,8 @@ pub const ServerStats = struct {
     peak: std.atomic.Value(usize) = .init(0),
     admitted: std.atomic.Value(usize) = .init(0),
     rejected: std.atomic.Value(usize) = .init(0),
+    finished: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(usize) = .init(0),
 };
 
 const H2Connection = struct {
@@ -158,6 +281,7 @@ fn shutdownH2(group: *Io.Group, registry: *H2Registry, stats: *ServerStats, io: 
         registry.shutdownAll(io);
     }
     group.cancel(io);
+    std.debug.assert(stats.active.load(.acquire) == 0);
 }
 
 fn sentinelPath(allocator: std.mem.Allocator, path: []const u8) ![:0]u8 {
@@ -168,16 +292,8 @@ fn sentinelPath(allocator: std.mem.Allocator, path: []const u8) ![:0]u8 {
     return copy;
 }
 
-fn setTimeout(socket: net.Socket.Handle, duration: Io.Clock.Duration) !void {
-    if (comptime @import("builtin").os.tag == .windows) return error.UnsupportedPlatform;
-    const nanos = @max(duration.raw.nanoseconds, 1_000);
-    const timeout = std.posix.timeval{
-        .sec = @intCast(@divFloor(nanos, std.time.ns_per_s)),
-        .usec = @intCast(@divFloor(@mod(nanos, std.time.ns_per_s), std.time.ns_per_us)),
-    };
-    const bytes = std.mem.asBytes(&timeout);
-    try std.posix.setsockopt(socket, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, bytes);
-    try std.posix.setsockopt(socket, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, bytes);
+fn timeoutNs(duration: Io.Clock.Duration) u64 {
+    return @intCast(@min(@max(duration.raw.nanoseconds, 1_000), std.math.maxInt(u64)));
 }
 
 /// Serves HTTP/2 over a dedicated TLS listener. The TLS context (certificate
@@ -194,7 +310,8 @@ pub fn serveTls(
     private_key_file: []const u8,
     config: ServerConfig,
 ) !void {
-    if (config.max_connections == 0) return error.InvalidServerConfiguration;
+    const budget_limits = if (config.process_budget) |shared| shared.limits else config.process_limits;
+    if (config.max_connections == 0 or !validLimits(config.limits) or !validProcessLimits(budget_limits)) return error.InvalidServerConfiguration;
     const certificate = try sentinelPath(allocator, certificate_file);
     defer allocator.free(certificate);
     const private_key = try sentinelPath(allocator, private_key_file);
@@ -205,11 +322,15 @@ pub fn serveTls(
 
     var local_stats: ServerStats = .{};
     const stats = config.stats orelse &local_stats;
+    var local_process_stats: ProcessStats = .{};
+    var local_budget = ProcessBudget.init(budget_limits, &local_process_stats);
+    const budget = config.process_budget orelse &local_budget;
     var group: Io.Group = .init;
     var registry: H2Registry = .{};
     errdefer {
         registry.shutdownAll(io);
         group.cancel(io);
+        std.debug.assert(stats.active.load(.acquire) == 0);
     }
 
     const Task = struct {
@@ -218,21 +339,29 @@ pub fn serveTls(
         stream: *H2Connection,
         registry: *H2Registry,
         active: *std.atomic.Value(usize),
+        stats: *ServerStats,
         tls_context: *TlsContext,
         app: *const App,
         config: ServerConfig,
+        budget: *ProcessBudget,
 
         fn run(task: *@This()) Io.Cancelable!void {
+            defer _ = task.stats.finished.fetchAdd(1, .monotonic);
             defer _ = task.active.fetchSub(1, .acq_rel);
             defer task.allocator.destroy(task);
             defer task.allocator.destroy(task.stream);
+            defer _ = ProcessBudget.callback(task.budget, 5, 1, 0);
             defer task.stream.stream.close(task.io);
             defer task.registry.remove(task.stream, task.io);
 
-            setTimeout(task.stream.stream.socket.handle, task.config.io_timeout) catch return;
-            var adapter = Adapter(App).init(task.allocator, task.app, task.config.limits) catch return;
+            var adapter = Adapter(App).initWithBudget(task.allocator, task.app, task.config.limits, task.budget) catch {
+                _ = task.stats.failed.fetchAdd(1, .monotonic);
+                return;
+            };
             defer adapter.deinit();
-            adapter.serveTlsContext(task.stream.stream.socket.handle, task.tls_context) catch {};
+            adapter.serveTlsContext(task.stream.stream.socket.handle, task.tls_context, task.config) catch {
+                _ = task.stats.failed.fetchAdd(1, .monotonic);
+            };
         }
     };
 
@@ -245,12 +374,16 @@ pub fn serveTls(
             },
             else => return err,
         };
-        if (!reserveH2(stats, config.max_connections)) {
+        const local_reserved = reserveH2(stats, config.max_connections);
+        const process_reserved = local_reserved and ProcessBudget.callback(budget, 5, 1, 1) != 0;
+        if (!process_reserved) {
             _ = stats.rejected.fetchAdd(1, .monotonic);
+            if (local_reserved) _ = stats.active.fetchSub(1, .acq_rel);
             stream.close(io);
             continue;
         }
         const connection = allocator.create(H2Connection) catch |err| {
+            _ = ProcessBudget.callback(budget, 5, 1, 0);
             _ = stats.active.fetchSub(1, .acq_rel);
             stream.close(io);
             return err;
@@ -262,6 +395,7 @@ pub fn serveTls(
             connection.stream.close(io);
             allocator.destroy(connection);
             _ = stats.active.fetchSub(1, .acq_rel);
+            _ = ProcessBudget.callback(budget, 5, 1, 0);
             return err;
         };
         task.* = .{
@@ -270,9 +404,11 @@ pub fn serveTls(
             .stream = connection,
             .registry = &registry,
             .active = &stats.active,
+            .stats = stats,
             .tls_context = tls_context,
             .app = app,
             .config = config,
+            .budget = budget,
         };
         group.concurrent(io, Task.run, .{task}) catch |err| {
             registry.remove(connection, io);
@@ -280,6 +416,7 @@ pub fn serveTls(
             allocator.destroy(connection);
             allocator.destroy(task);
             _ = stats.active.fetchSub(1, .acq_rel);
+            _ = ProcessBudget.callback(budget, 5, 1, 0);
             return err;
         };
     }
@@ -292,11 +429,29 @@ pub const Limits = struct {
     max_concurrent_streams: usize = 64,
     /// Aggregate buffered request bodies retained by one connection.
     max_connection_body_bytes: usize = 4 * 1024 * 1024,
+    /// Aggregate response body bytes retained by one connection.
+    max_response_bytes: usize = 4 * 1024 * 1024,
     rapid_reset_burst: u64 = 1000,
     rapid_reset_rate: u64 = 33,
 
     pub const default: Limits = .{};
 };
+
+fn validProcessLimits(limits: ProcessLimits) bool {
+    return limits.active_connections > 0 and limits.active_streams > 0 and
+        limits.request_body_bytes > 0 and limits.response_body_bytes > 0 and
+        limits.header_bytes > 0;
+}
+
+fn validLimits(limits: Limits) bool {
+    return limits.max_concurrent_streams > 0 and limits.max_concurrent_streams <= std.math.maxInt(u32) and
+        limits.request.max_headers > 0 and limits.request.header_bytes > 0 and
+        limits.request.max_body_bytes > 0 and limits.max_connection_body_bytes >= limits.request.max_body_bytes and
+        limits.max_response_bytes > 0 and limits.max_connection_body_bytes <= std.math.maxInt(i32) and
+        limits.rapid_reset_burst > 0 and limits.rapid_reset_rate > 0 and
+        limits.request.header_bytes <= std.math.maxInt(u32) and
+        limits.max_concurrent_streams <= std.math.maxInt(usize) / limits.request.header_bytes;
+}
 
 /// Runs one HTTP/2 connection over caller-owned Zig I/O interfaces. The caller
 /// owns TLS, deadlines, connection admission, and socket shutdown; this adapter
@@ -342,6 +497,9 @@ pub fn Adapter(comptime App: type) type {
             app: *const App,
             limits: Limits,
             scratch: std.heap.ArenaAllocator,
+            local_stats: ProcessStats,
+            local_budget: ProcessBudget,
+            budget: *ProcessBudget,
         };
 
         allocator: std.mem.Allocator,
@@ -349,6 +507,17 @@ pub fn Adapter(comptime App: type) type {
         inner: *CSession,
 
         pub fn init(allocator: std.mem.Allocator, app: *const App, limits: Limits) !Self {
+            if (!validLimits(limits)) return error.InvalidHttp2Limits;
+            return initWithBudget(allocator, app, limits, null);
+        }
+
+        fn initWithBudget(allocator: std.mem.Allocator, app: *const App, limits: Limits, shared_budget: ?*ProcessBudget) !Self {
+            const local_limits: ProcessLimits = .{
+                .active_streams = limits.max_concurrent_streams,
+                .request_body_bytes = limits.max_connection_body_bytes,
+                .response_body_bytes = limits.max_response_bytes,
+                .header_bytes = limits.max_concurrent_streams * limits.request.header_bytes,
+            };
             const context = try allocator.create(Context);
             errdefer allocator.destroy(context);
             context.* = .{
@@ -356,7 +525,12 @@ pub fn Adapter(comptime App: type) type {
                 .app = app,
                 .limits = limits,
                 .scratch = std.heap.ArenaAllocator.init(allocator),
+                .local_stats = .{},
+                .local_budget = undefined,
+                .budget = undefined,
             };
+            context.local_budget = .{ .limits = local_limits, .stats = &context.local_stats };
+            context.budget = shared_budget orelse &context.local_budget;
             errdefer context.scratch.deinit();
             const inner = zoda_http2_session_new(
                 context,
@@ -366,6 +540,13 @@ pub fn Adapter(comptime App: type) type {
                 limits.request.header_bytes,
                 limits.request.max_body_bytes,
                 limits.max_connection_body_bytes,
+                limits.max_response_bytes,
+                context.budget.limits.active_streams,
+                context.budget.limits.request_body_bytes,
+                context.budget.limits.response_body_bytes,
+                context.budget.limits.header_bytes,
+                ProcessBudget.callback,
+                context.budget,
                 limits.rapid_reset_burst,
                 limits.rapid_reset_rate,
             ) orelse return error.Http2SessionInitFailed;
@@ -376,6 +557,14 @@ pub fn Adapter(comptime App: type) type {
             zoda_http2_session_del(self.inner);
             self.context.scratch.deinit();
             self.allocator.destroy(self.context);
+        }
+
+        /// Connection-local retained-byte and reset/rejection counters. These
+        /// return to zero once every stream on the connection has closed.
+        pub fn sessionStats(self: *const Self) CSessionStats {
+            var stats: CSessionStats = undefined;
+            zoda_http2_session_get_stats(self.inner, &stats);
+            return stats;
         }
 
         /// Feeds received HTTP/2 bytes and returns an owned slice of response
@@ -398,12 +587,18 @@ pub fn Adapter(comptime App: type) type {
         pub fn drainOutput(self: *Self) ![]u8 {
             var output: std.ArrayList(u8) = .empty;
             errdefer output.deinit(self.allocator);
+            const response_headers = self.context.limits.request.header_bytes * self.context.limits.max_concurrent_streams;
+            const body_and_headers = std.math.add(usize, self.context.limits.max_response_bytes, response_headers) catch return error.Http2OutputLimitExceeded;
+            const output_limit = std.math.add(usize, body_and_headers, 1024 * 1024) catch return error.Http2OutputLimitExceeded;
             while (true) {
                 var data: ?[*]const u8 = null;
                 const len = zoda_http2_session_next_output(self.inner, &data);
                 if (len < 0) return error.Http2SendError;
                 if (len == 0) break;
-                try output.appendSlice(self.allocator, data.?[0..@intCast(len)]);
+                const n: usize = @intCast(len);
+                if (output.items.len > output_limit or n > output_limit - output.items.len)
+                    return error.Http2OutputLimitExceeded;
+                try output.appendSlice(self.allocator, data.?[0..n]);
             }
             return output.toOwnedSlice(self.allocator);
         }
@@ -421,10 +616,10 @@ pub fn Adapter(comptime App: type) type {
             const tls_context = zoda_http2_tls_context_new(certificate_file.ptr, private_key_file.ptr) orelse
                 return error.InvalidTlsConfiguration;
             defer zoda_http2_tls_context_del(tls_context);
-            try self.serveTlsContext(socket_fd, tls_context);
+            try self.serveTlsContext(socket_fd, tls_context, .{});
         }
 
-        fn serveTlsContext(self: *Self, socket_fd: c_int, tls_context: *TlsContext) !void {
+        fn serveTlsContext(self: *Self, socket_fd: c_int, tls_context: *TlsContext, config: ServerConfig) !void {
             const rv = zoda_http2_serve_tls(
                 tls_context,
                 socket_fd,
@@ -435,8 +630,20 @@ pub fn Adapter(comptime App: type) type {
                 self.context.limits.request.header_bytes,
                 self.context.limits.request.max_body_bytes,
                 self.context.limits.max_connection_body_bytes,
+                self.context.limits.max_response_bytes,
+                self.context.budget.limits.active_streams,
+                self.context.budget.limits.request_body_bytes,
+                self.context.budget.limits.response_body_bytes,
+                self.context.budget.limits.header_bytes,
+                ProcessBudget.callback,
+                self.context.budget,
                 self.context.limits.rapid_reset_burst,
                 self.context.limits.rapid_reset_rate,
+                timeoutNs(config.handshake_timeout),
+                timeoutNs(config.initial_connection_timeout),
+                timeoutNs(config.frame_read_timeout),
+                timeoutNs(config.response_write_timeout),
+                timeoutNs(config.idle_timeout),
             );
             if (rv != 0) return error.Http2TlsFailed;
         }
@@ -454,7 +661,7 @@ pub fn Adapter(comptime App: type) type {
             out: *CResponse,
         ) callconv(.c) c_int {
             const context: *Context = @ptrCast(@alignCast(raw.?));
-            _ = context.scratch.reset(.retain_capacity);
+            _ = context.scratch.reset(.free_all);
             const allocator = context.scratch.allocator();
             const method_bytes = method_ptr[0..method_len];
             const target = target_ptr[0..target_len];
@@ -505,6 +712,28 @@ pub fn Adapter(comptime App: type) type {
             defer response.deinit();
             if (response.stream != null) {
                 setPlain(allocator, out, 501, "streaming responses are unsupported over HTTP/2") catch return -1;
+                return 0;
+            }
+
+            var response_header_bytes: usize = 0;
+            var oversized_response = response.body.len > context.limits.max_response_bytes or
+                response.header_count > context.limits.request.max_headers;
+            for (response.headers[0..response.header_count]) |header| {
+                const field_bytes = std.math.add(usize, header.name.len, header.value.len) catch {
+                    oversized_response = true;
+                    break;
+                };
+                response_header_bytes = std.math.add(usize, response_header_bytes, field_bytes) catch {
+                    oversized_response = true;
+                    break;
+                };
+                if (response_header_bytes > context.limits.request.header_bytes) {
+                    oversized_response = true;
+                    break;
+                }
+            }
+            if (oversized_response) {
+                setPlain(allocator, out, 503, "response exceeds HTTP/2 resource limits") catch return -1;
                 return 0;
             }
 
@@ -664,6 +893,22 @@ test "nghttp2 adapter dispatches bounded origin-form requests and filters respon
     ));
     try std.testing.expectEqual(@as(u16, 413), response.status);
     try std.testing.expectEqual(@as(usize, 1), calls);
+
+    var response_bounded = try Bridge.init(std.testing.allocator, &app, .{ .max_response_bytes = 4 });
+    defer response_bounded.deinit();
+    try std.testing.expectEqual(@as(c_int, 0), Bridge.dispatch(
+        response_bounded.context,
+        "POST",
+        4,
+        "/echo",
+        5,
+        null,
+        0,
+        "payload",
+        7,
+        &response,
+    ));
+    try std.testing.expectEqual(@as(u16, 503), response.status);
 }
 
 test "HTTP/2 runtime admission remains within its configured connection limit" {
@@ -676,4 +921,461 @@ test "HTTP/2 runtime admission remains within its configured connection limit" {
     _ = stats.active.fetchSub(1, .acq_rel);
     try std.testing.expect(reserveH2(&stats, 2));
     try std.testing.expectEqual(@as(usize, 3), stats.admitted.load(.acquire));
+}
+
+test "process HTTP/2 budgets reject overage and recover accounting" {
+    var stats: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{
+        .active_connections = 1,
+        .active_streams = 2,
+        .request_body_bytes = 5,
+        .response_body_bytes = 7,
+        .header_bytes = 9,
+    }, &stats);
+    const reserve = ProcessBudget.callback;
+    try std.testing.expectEqual(@as(c_int, 1), reserve(&budget, 0, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 1), reserve(&budget, 0, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), reserve(&budget, 0, 1, 1));
+    _ = reserve(&budget, 6, 1, 1);
+    _ = reserve(&budget, 6, 1, 1);
+    try std.testing.expectEqual(@as(c_int, 1), reserve(&budget, 1, 5, 1));
+    try std.testing.expectEqual(@as(c_int, 0), reserve(&budget, 1, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 1), reserve(&budget, 2, 7, 1));
+    try std.testing.expectEqual(@as(c_int, 1), reserve(&budget, 3, 9, 1));
+    _ = reserve(&budget, 0, 2, 0);
+    _ = reserve(&budget, 1, 5, 0);
+    _ = reserve(&budget, 2, 7, 0);
+    _ = reserve(&budget, 3, 9, 0);
+    try std.testing.expectEqual(@as(usize, 0), stats.active_streams.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), stats.request_body_bytes.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), stats.response_body_bytes.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), stats.header_bytes.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), stats.limit_rejections.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), stats.snapshot().limit_rejections);
+}
+
+test "HTTP/2 rejects zero process budget limits" {
+    try std.testing.expect(!validProcessLimits(.{ .active_connections = 0 }));
+    try std.testing.expect(!validProcessLimits(.{ .active_streams = 0 }));
+    try std.testing.expect(!validProcessLimits(.{ .response_body_bytes = 0 }));
+    try std.testing.expect(validProcessLimits(.{}));
+}
+
+test "HTTP/2 rejects zero and inconsistent per-connection limits" {
+    try std.testing.expect(!validLimits(.{ .max_concurrent_streams = 0 }));
+    try std.testing.expect(!validLimits(.{ .request = .{ .max_body_bytes = 0 } }));
+    try std.testing.expect(!validLimits(.{ .request = .{ .header_bytes = 0 } }));
+    try std.testing.expect(!validLimits(.{ .max_response_bytes = 0 }));
+    try std.testing.expect(!validLimits(.{ .rapid_reset_burst = 0 }));
+    try std.testing.expect(!validLimits(.{ .rapid_reset_rate = 0 }));
+    try std.testing.expect(!validLimits(.{
+        .request = .{ .max_body_bytes = 10 },
+        .max_connection_body_bytes = 5,
+    }));
+    try std.testing.expect(validLimits(.default));
+}
+
+fn h2Frame(out: *std.ArrayList(u8), allocator: std.mem.Allocator, ftype: u8, flags: u8, stream_id: u32, payload: []const u8) !void {
+    try out.append(allocator, @intCast(payload.len >> 16));
+    try out.append(allocator, @intCast((payload.len >> 8) & 0xff));
+    try out.append(allocator, @intCast(payload.len & 0xff));
+    try out.append(allocator, ftype);
+    try out.append(allocator, flags);
+    try out.append(allocator, @intCast((stream_id >> 24) & 0x7f));
+    try out.append(allocator, @intCast((stream_id >> 16) & 0xff));
+    try out.append(allocator, @intCast((stream_id >> 8) & 0xff));
+    try out.append(allocator, @intCast(stream_id & 0xff));
+    try out.appendSlice(allocator, payload);
+}
+
+fn hpackField(out: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8, value: []const u8) !void {
+    try out.append(allocator, 0x00);
+    try out.append(allocator, @intCast(name.len));
+    try out.appendSlice(allocator, name);
+    try out.append(allocator, @intCast(value.len));
+    try out.appendSlice(allocator, value);
+}
+
+fn h2GetHeaders(out: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+    try h2RequestHeaders(out, allocator, "GET");
+}
+
+fn h2RequestHeaders(out: *std.ArrayList(u8), allocator: std.mem.Allocator, method: []const u8) !void {
+    try hpackField(out, allocator, ":method", method);
+    try hpackField(out, allocator, ":scheme", "https");
+    try hpackField(out, allocator, ":path", "/");
+    try hpackField(out, allocator, ":authority", "localhost");
+}
+
+fn h2Rst(out: *std.ArrayList(u8), allocator: std.mem.Allocator, stream_id: u32, error_code: u32) !void {
+    var payload: [4]u8 = .{
+        @intCast(error_code >> 24),         @intCast((error_code >> 16) & 0xff),
+        @intCast((error_code >> 8) & 0xff), @intCast(error_code & 0xff),
+    };
+    try h2Frame(out, allocator, 0x03, 0x00, stream_id, &payload);
+}
+
+fn expectH2Baseline(stats: *const ProcessStats) !void {
+    try std.testing.expectEqual(@as(usize, 0), stats.active_connections.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), stats.active_streams.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), stats.request_body_bytes.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), stats.response_body_bytes.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), stats.header_bytes.load(.acquire));
+}
+
+fn h2HasFrame(bytes: []const u8, ftype: u8, stream_id: u32) bool {
+    var offset: usize = 0;
+    while (offset + 9 <= bytes.len) {
+        const len = (@as(usize, bytes[offset]) << 16) | (@as(usize, bytes[offset + 1]) << 8) | bytes[offset + 2];
+        const sid = (@as(u32, bytes[offset + 5] & 0x7f) << 24) | (@as(u32, bytes[offset + 6]) << 16) |
+            (@as(u32, bytes[offset + 7]) << 8) | bytes[offset + 8];
+        if (bytes[offset + 3] == ftype and sid == stream_id) return true;
+        offset += 9 + len;
+    }
+    return false;
+}
+
+test "HTTP/2 process stream-budget refusal resets only the refused stream" {
+    const allocator = std.testing.allocator;
+    const TestApp = struct {
+        fn dispatch(_: *const @This(), req: *zoda.router.Request) !zoda.response.Response {
+            _ = req;
+            var response = zoda.response.Response.init(std.testing.allocator);
+            try response.text(200, "ok");
+            return response;
+        }
+    };
+    const app = TestApp{};
+    var stats: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{
+        .active_connections = 4,
+        .active_streams = 1,
+        .request_body_bytes = 1024,
+        .response_body_bytes = 1024,
+        .header_bytes = 4096,
+    }, &stats);
+    var adapter = try Adapter(TestApp).initWithBudget(allocator, &app, .default, &budget);
+    defer adapter.deinit();
+
+    var headers: std.ArrayList(u8) = .empty;
+    defer headers.deinit(allocator);
+    try h2GetHeaders(&headers, allocator);
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try wire.appendSlice(allocator, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    try h2Frame(&wire, allocator, 0x04, 0x00, 0, &.{});
+    try h2Frame(&wire, allocator, 0x01, 0x04, 1, headers.items);
+    const first = try adapter.receive(wire.items);
+    allocator.free(first);
+    try std.testing.expectEqual(@as(usize, 1), stats.active_streams.load(.acquire));
+
+    var refused_wire: std.ArrayList(u8) = .empty;
+    defer refused_wire.deinit(allocator);
+    try h2Frame(&refused_wire, allocator, 0x01, 0x05, 3, headers.items);
+    const refused = try adapter.receive(refused_wire.items);
+    defer allocator.free(refused);
+    try std.testing.expect(h2HasFrame(refused, 0x03, 3));
+    try std.testing.expectEqual(@as(usize, 1), stats.active_streams.load(.acquire));
+    try std.testing.expect(stats.limit_rejections.load(.acquire) >= 1);
+
+    var finish: std.ArrayList(u8) = .empty;
+    defer finish.deinit(allocator);
+    try h2Frame(&finish, allocator, 0x00, 0x01, 1, &.{});
+    const done = try adapter.receive(finish.items);
+    defer allocator.free(done);
+    try std.testing.expectEqual(@as(usize, 0), stats.active_streams.load(.acquire));
+}
+
+const EchoApp = struct {
+    calls: *usize,
+    fn dispatch(self: *const @This(), req: *zoda.router.Request) !zoda.response.Response {
+        self.calls.* += 1;
+        var response = zoda.response.Response.init(std.testing.allocator);
+        try response.text(200, req.body);
+        return response;
+    }
+};
+
+fn h2PrefaceAndSettings(out: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+    try out.appendSlice(allocator, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    try h2Frame(out, allocator, 0x04, 0x00, 0, &.{});
+}
+
+test "HTTP/2 rapid reset bursts trigger GOAWAY and recover accounting" {
+    const allocator = std.testing.allocator;
+    var calls: usize = 0;
+    const app = EchoApp{ .calls = &calls };
+    var stats: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &stats);
+    var adapter = try Adapter(EchoApp).initWithBudget(allocator, &app, .{ .rapid_reset_burst = 3, .rapid_reset_rate = 1 }, &budget);
+
+    var headers: std.ArrayList(u8) = .empty;
+    defer headers.deinit(allocator);
+    try h2GetHeaders(&headers, allocator);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    var stream_id: u32 = 1;
+    for (0..8) |_| {
+        try h2Frame(&wire, allocator, 0x01, 0x04, stream_id, headers.items);
+        try h2Rst(&wire, allocator, stream_id, 0x8);
+        stream_id += 2;
+    }
+    const output = try adapter.receive(wire.items);
+    defer allocator.free(output);
+    try std.testing.expect(h2HasFrame(output, 0x07, 0));
+    try std.testing.expect(stats.resets.load(.acquire) >= 3);
+    adapter.deinit();
+    try expectH2Baseline(&stats);
+}
+
+test "HTTP/2 oversized request headers are rejected and recover accounting" {
+    const allocator = std.testing.allocator;
+    var calls: usize = 0;
+    const app = EchoApp{ .calls = &calls };
+    var stats: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &stats);
+    var adapter = try Adapter(EchoApp).initWithBudget(allocator, &app, .{ .request = .{ .header_bytes = 20 } }, &budget);
+
+    var headers: std.ArrayList(u8) = .empty;
+    defer headers.deinit(allocator);
+    try h2GetHeaders(&headers, allocator);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    try h2Frame(&wire, allocator, 0x01, 0x05, 1, headers.items);
+    const output = try adapter.receive(wire.items);
+    defer allocator.free(output);
+    try std.testing.expectEqual(@as(usize, 0), calls);
+    try std.testing.expect(stats.limit_rejections.load(.acquire) >= 1);
+    adapter.deinit();
+    try expectH2Baseline(&stats);
+}
+
+test "HTTP/2 oversized request body is rejected and recovers accounting" {
+    const allocator = std.testing.allocator;
+    var calls: usize = 0;
+    const app = EchoApp{ .calls = &calls };
+    var stats: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &stats);
+    var adapter = try Adapter(EchoApp).initWithBudget(allocator, &app, .{ .request = .{ .max_body_bytes = 8 } }, &budget);
+
+    var headers: std.ArrayList(u8) = .empty;
+    defer headers.deinit(allocator);
+    try h2RequestHeaders(&headers, allocator, "POST");
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    try h2Frame(&wire, allocator, 0x01, 0x04, 1, headers.items);
+    try h2Frame(&wire, allocator, 0x00, 0x01, 1, "0123456789abcdef");
+    const output = try adapter.receive(wire.items);
+    defer allocator.free(output);
+    try std.testing.expectEqual(@as(usize, 0), calls);
+    try std.testing.expect(stats.limit_rejections.load(.acquire) >= 1);
+    adapter.deinit();
+    try expectH2Baseline(&stats);
+}
+
+test "HTTP/2 aggregate request-body budget rejects only excess streams and recovers" {
+    const allocator = std.testing.allocator;
+    var calls: usize = 0;
+    const app = EchoApp{ .calls = &calls };
+    var stats: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &stats);
+    var adapter = try Adapter(EchoApp).initWithBudget(allocator, &app, .{
+        .request = .{ .max_body_bytes = 8 },
+        .max_connection_body_bytes = 10,
+    }, &budget);
+
+    var headers: std.ArrayList(u8) = .empty;
+    defer headers.deinit(allocator);
+    try h2RequestHeaders(&headers, allocator, "POST");
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    try h2Frame(&wire, allocator, 0x01, 0x04, 1, headers.items);
+    try h2Frame(&wire, allocator, 0x00, 0x01, 1, "01234567");
+    try h2Frame(&wire, allocator, 0x01, 0x04, 3, headers.items);
+    try h2Frame(&wire, allocator, 0x00, 0x01, 3, "01234567");
+    const output = try adapter.receive(wire.items);
+    defer allocator.free(output);
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    try std.testing.expect(stats.limit_rejections.load(.acquire) >= 1);
+    adapter.deinit();
+    try expectH2Baseline(&stats);
+}
+
+test "HTTP/2 CONTINUATION flood is bounded and recovers accounting" {
+    const allocator = std.testing.allocator;
+    var calls: usize = 0;
+    const app = EchoApp{ .calls = &calls };
+    var stats: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &stats);
+    var adapter = try Adapter(EchoApp).initWithBudget(allocator, &app, .default, &budget);
+
+    var headers: std.ArrayList(u8) = .empty;
+    defer headers.deinit(allocator);
+    try h2GetHeaders(&headers, allocator);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    try h2Frame(&wire, allocator, 0x01, 0x00, 1, headers.items);
+    for (0..9) |_| try h2Frame(&wire, allocator, 0x09, 0x00, 1, &.{0x00});
+    try std.testing.expectError(error.Http2ProtocolError, adapter.receive(wire.items));
+    adapter.deinit();
+    try expectH2Baseline(&stats);
+}
+
+test "HTTP/2 process response budget yields bounded rejection and recovers" {
+    const allocator = std.testing.allocator;
+    const FixedApp = struct {
+        calls: *usize,
+        fn dispatch(self: *const @This(), req: *zoda.router.Request) !zoda.response.Response {
+            _ = req;
+            self.calls.* += 1;
+            var response = zoda.response.Response.init(std.testing.allocator);
+            try response.text(200, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            return response;
+        }
+    };
+    var calls: usize = 0;
+    const app = FixedApp{ .calls = &calls };
+    var stats: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{ .response_body_bytes = 50 }, &stats);
+    var adapter = try Adapter(FixedApp).initWithBudget(allocator, &app, .default, &budget);
+
+    var headers: std.ArrayList(u8) = .empty;
+    defer headers.deinit(allocator);
+    try h2GetHeaders(&headers, allocator);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    try h2Frame(&wire, allocator, 0x01, 0x05, 1, headers.items);
+    try h2Frame(&wire, allocator, 0x01, 0x05, 3, headers.items);
+    const output = try adapter.receive(wire.items);
+    defer allocator.free(output);
+    try std.testing.expectEqual(@as(usize, 2), calls);
+    try std.testing.expect(stats.limit_rejections.load(.acquire) >= 1);
+    adapter.deinit();
+    try expectH2Baseline(&stats);
+}
+
+test "HTTP/2 peer GOAWAY finishes admitted streams and recovers accounting" {
+    const allocator = std.testing.allocator;
+    var calls: usize = 0;
+    const app = EchoApp{ .calls = &calls };
+    var stats: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &stats);
+    var adapter = try Adapter(EchoApp).initWithBudget(allocator, &app, .default, &budget);
+
+    var headers: std.ArrayList(u8) = .empty;
+    defer headers.deinit(allocator);
+    try h2GetHeaders(&headers, allocator);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    try h2Frame(&wire, allocator, 0x01, 0x05, 1, headers.items);
+    var goaway: [8]u8 = .{ 0, 0, 0, 1, 0, 0, 0, 0 };
+    try h2Frame(&wire, allocator, 0x07, 0x00, 0, &goaway);
+    const output = try adapter.receive(wire.items);
+    defer allocator.free(output);
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    adapter.deinit();
+    try expectH2Baseline(&stats);
+}
+
+test "HTTP/2 malformed frame raises a GOAWAY connection error and recovers accounting" {
+    const allocator = std.testing.allocator;
+    var calls: usize = 0;
+    const app = EchoApp{ .calls = &calls };
+    var stats: ProcessStats = .{};
+    var budget = ProcessBudget.init(.{}, &stats);
+    var adapter = try Adapter(EchoApp).initWithBudget(allocator, &app, .default, &budget);
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    try h2Frame(&wire, allocator, 0x00, 0x00, 0, "data-on-stream-zero");
+    const output = try adapter.receive(wire.items);
+    defer allocator.free(output);
+    try std.testing.expect(h2HasFrame(output, 0x07, 0));
+    try std.testing.expectEqual(@as(usize, 0), calls);
+    adapter.deinit();
+    try expectH2Baseline(&stats);
+}
+
+test "HTTP/2 adapter survives induced allocation failures without leaking" {
+    const allocator = std.testing.allocator;
+    var calls: usize = 0;
+    const app = EchoApp{ .calls = &calls };
+    var headers: std.ArrayList(u8) = .empty;
+    defer headers.deinit(allocator);
+    try h2RequestHeaders(&headers, allocator, "POST");
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(allocator);
+    try h2PrefaceAndSettings(&wire, allocator);
+    try h2Frame(&wire, allocator, 0x01, 0x04, 1, headers.items);
+    try h2Frame(&wire, allocator, 0x00, 0x01, 1, "payload");
+
+    var fail_index: usize = 0;
+    while (fail_index < 40) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        const fa = failing.allocator();
+        var adapter = Adapter(EchoApp).init(fa, &app, .default) catch continue;
+        const output = adapter.receive(wire.items) catch {
+            adapter.deinit();
+            continue;
+        };
+        fa.free(output);
+        adapter.deinit();
+    }
+}
+
+test "HTTP/2 forced shutdown wakes and reaps an idle connection worker" {
+    const io = std.testing.io;
+    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const client = try net.IpAddress.connect(&listener.socket.address, io, .{
+        .mode = .stream,
+        .protocol = .tcp,
+    });
+    defer client.close(io);
+    var connection: H2Connection = .{ .stream = try listener.accept(io) };
+    var registry: H2Registry = .{};
+    registry.add(&connection, io);
+    var stats: ServerStats = .{};
+    stats.active.store(1, .release);
+    var started: std.atomic.Value(bool) = .init(false);
+    var group: Io.Group = .init;
+
+    const Worker = struct {
+        fn run(
+            stream: *H2Connection,
+            worker_registry: *H2Registry,
+            worker_stats: *ServerStats,
+            did_start: *std.atomic.Value(bool),
+            worker_io: Io,
+        ) Io.Cancelable!void {
+            defer _ = worker_stats.active.fetchSub(1, .acq_rel);
+            defer stream.stream.close(worker_io);
+            defer worker_registry.remove(stream, worker_io);
+            did_start.store(true, .release);
+            var buffer: [1]u8 = undefined;
+            var reader = stream.stream.reader(worker_io, &buffer);
+            _ = reader.interface.readSliceShort(&buffer) catch return;
+        }
+    };
+
+    try group.concurrent(io, Worker.run, .{ &connection, &registry, &stats, &started, io });
+    const start_deadline = Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromSeconds(1), .clock = .awake });
+    while (!started.load(.acquire)) {
+        if (start_deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.WorkerDidNotStart;
+        try Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+
+    shutdownH2(&group, &registry, &stats, io, .{ .raw = .fromMilliseconds(20), .clock = .awake });
+    try std.testing.expectEqual(@as(usize, 0), stats.active.load(.acquire));
+    try std.testing.expect(registry.first == null);
 }

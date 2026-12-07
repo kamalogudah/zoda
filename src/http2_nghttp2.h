@@ -27,12 +27,27 @@ typedef int (*zoda_http2_dispatch_fn)(
 
 typedef struct zoda_http2_session zoda_http2_session;
 typedef struct ssl_ctx_st zoda_http2_tls_context;
+typedef struct {
+  size_t active_streams;
+  size_t active_request_body_bytes;
+  size_t active_response_body_bytes;
+  size_t active_header_bytes;
+  size_t resets;
+  size_t limit_rejections;
+} zoda_http2_session_stats;
+typedef int (*zoda_http2_budget_fn)(void *context, unsigned int kind,
+                                    size_t amount, int reserve);
 
 zoda_http2_session *zoda_http2_session_new(
     void *context, zoda_http2_dispatch_fn dispatch, size_t max_concurrent_streams,
     size_t max_headers, size_t max_header_bytes, size_t max_body_bytes,
-    size_t max_connection_body_bytes,
+    size_t max_connection_body_bytes, size_t max_response_bytes,
+    size_t max_process_streams, size_t max_process_body_bytes,
+    size_t max_process_response_bytes, size_t max_process_header_bytes,
+    zoda_http2_budget_fn budget, void *budget_context,
     uint64_t reset_burst, uint64_t reset_rate);
+void zoda_http2_session_get_stats(const zoda_http2_session *session,
+                                  zoda_http2_session_stats *stats);
 void zoda_http2_session_del(zoda_http2_session *session);
 int zoda_http2_session_feed(zoda_http2_session *session, const uint8_t *data,
                             size_t len, size_t *consumed);
@@ -45,8 +60,19 @@ int zoda_http2_serve_tls(zoda_http2_tls_context *tls_context, int socket_fd,
                          void *context,
                          zoda_http2_dispatch_fn dispatch,
                         size_t max_concurrent_streams, size_t max_headers,
-                         size_t max_header_bytes, size_t max_body_bytes,
-                         size_t max_connection_body_bytes,
-                         uint64_t reset_burst, uint64_t reset_rate);
+                          size_t max_header_bytes, size_t max_body_bytes,
+                           size_t max_connection_body_bytes,
+                           size_t max_response_bytes,
+                           size_t max_process_streams,
+                           size_t max_process_body_bytes,
+                           size_t max_process_response_bytes,
+                           size_t max_process_header_bytes,
+                           zoda_http2_budget_fn budget, void *budget_context,
+                          uint64_t reset_burst, uint64_t reset_rate,
+                          uint64_t handshake_timeout_ns,
+                          uint64_t initial_connection_timeout_ns,
+                          uint64_t frame_read_timeout_ns,
+                          uint64_t response_write_timeout_ns,
+                          uint64_t idle_timeout_ns);
 
 #endif
