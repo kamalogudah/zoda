@@ -466,7 +466,72 @@ fn serveOpenedFile(
         try http_cache.setBodyETag(res);
         _ = try http_cache.evaluate(req, res);
     }
+    if (res.status_code == 304) return true;
+
+    // A single bytes range is supported. Malformed and multi-range fields are
+    // ignored (the complete representation is sent), avoiding multipart
+    // framing and ensuring no malformed value can influence path resolution.
+    if (try requestRange(req)) |range| {
+        if (ifRangeMatches(req, res)) {
+            const selected = resolveRange(range, size) orelse {
+                res.clear();
+                try res.text(416, "Range Not Satisfiable");
+                var content_range: [32]u8 = undefined;
+                const value = try std.fmt.bufPrint(&content_range, "bytes */{d}", .{size});
+                try res.setHeader("Content-Range", value);
+                return true;
+            };
+            const owned_slice = try res.allocator.dupe(u8, res.body[@intCast(selected.start)..@intCast(selected.end + 1)]);
+            res.clear();
+            try res.replaceOwnedBody(206, options.content_type orelse contentType(path), owned_slice);
+            const content_range = try std.fmt.allocPrint(res.allocator, "bytes {d}-{d}/{d}", .{ selected.start, selected.end, size });
+            defer res.allocator.free(content_range);
+            try res.setHeader("X-Content-Type-Options", "nosniff");
+            try res.setHeader("Content-Range", content_range);
+            if (options.cache_control) |policy| try http_cache.setCacheControl(req, res, policy);
+        }
+    }
     return true;
+}
+
+const ByteRange = union(enum) { closed: struct { first: u64, last: u64 }, open: u64, suffix: u64 };
+const Interval = struct { start: u64, end: u64 };
+
+fn requestRange(req: *const router.Request) !?ByteRange {
+    const value = (try req.getHeaderOne("Range")) orelse return null;
+    if (!std.mem.startsWith(u8, value, "bytes=")) return null;
+    const spec = value[6..];
+    if (std.mem.indexOfScalar(u8, spec, ',') != null) return null;
+    const dash = std.mem.indexOfScalar(u8, spec, '-') orelse return null;
+    if (std.mem.indexOfScalar(u8, spec[dash + 1 ..], '-') != null) return null;
+    if (dash == 0) {
+        const suffix = std.fmt.parseInt(u64, spec[1..], 10) catch return null;
+        if (suffix == 0) return null;
+        return .{ .suffix = suffix };
+    }
+    const first = std.fmt.parseInt(u64, spec[0..dash], 10) catch return null;
+    if (dash + 1 == spec.len) return .{ .open = first };
+    const last = std.fmt.parseInt(u64, spec[dash + 1 ..], 10) catch return null;
+    if (last < first) return null;
+    return .{ .closed = .{ .first = first, .last = last } };
+}
+
+fn resolveRange(range: ByteRange, length: u64) ?Interval {
+    if (length == 0) return null;
+    return switch (range) {
+        .closed => |r| if (r.first >= length) null else .{ .start = r.first, .end = @min(r.last, length - 1) },
+        .open => |first| if (first >= length) null else .{ .start = first, .end = length - 1 },
+        .suffix => |count| .{ .start = length - @min(count, length), .end = length - 1 },
+    };
+}
+
+fn ifRangeMatches(req: *const router.Request, res: *const response.Response) bool {
+    const value = req.getHeaderOne("If-Range") catch return false;
+    const candidate = value orelse return true;
+    const etag = res.getHeaderOne("ETag") catch return false;
+    // Strong entity-tag comparison only. Dates and weak tags conservatively
+    // cause a full 200 response.
+    return etag != null and std.mem.startsWith(u8, candidate, "\"") and std.mem.eql(u8, candidate, etag.?);
 }
 
 /// Copies `path` into `buffer` when every `/`-separated segment is allowed.
@@ -835,6 +900,43 @@ test "ordinary hits are served with content types and skip routing" {
     try testing.expectEqual(@as(u16, 200), res.status_code);
     try testing.expectEqualStrings("hello", res.body);
     try testing.expectEqual(@as(usize, 0), probe_route.runs);
+}
+
+test "single byte ranges return exact 206 and unsatisfiable ranges return 416" {
+    if (!supported) return error.SkipZigTest;
+    var tree = try Tree.init();
+    defer tree.deinit();
+    const config: Config = .{ .root = tree.root };
+    var app = try initApp(&.{middleware(TestApp, &config)}, .{});
+    defer app.deinit();
+
+    const cases = .{
+        .{ "bytes=1-3", @as(u16, 206), "ell", "bytes 1-3/5" },
+        .{ "bytes=2-", @as(u16, 206), "llo", "bytes 2-4/5" },
+        .{ "bytes=-2", @as(u16, 206), "lo", "bytes 3-4/5" },
+        .{ "bytes=9-", @as(u16, 416), "Range Not Satisfiable", "bytes */5" },
+    };
+    inline for (cases) |case| {
+        var arena = try request.parseOriginForm(testing.allocator, .default, "/hello.txt");
+        defer arena.deinit();
+        try arena.copyHeaders(&.{.{ .name = "Range", .value = case[0] }});
+        var req = arena.requestView(.get);
+        var res = try app.dispatch(&req);
+        defer res.deinit();
+        try testing.expectEqual(case[1], res.status_code);
+        try testing.expectEqualStrings(case[2], res.body);
+        try testing.expectEqualStrings(case[3], (try res.getHeaderOne("Content-Range")).?);
+    }
+}
+
+test "range syntax rejects overflow and ignores malformed or multiple ranges" {
+    const headers = [_]router.Header{.{ .name = "Range", .value = "bytes=18446744073709551616-" }};
+    const req: router.Request = .{ .method = .get, .segments = &.{}, .headers = &headers };
+    try testing.expect((try requestRange(&req)) == null);
+    const multi = [_]router.Header{.{ .name = "Range", .value = "bytes=0-1,3-4" }};
+    const multi_req: router.Request = .{ .method = .get, .segments = &.{}, .headers = &multi };
+    try testing.expect((try requestRange(&multi_req)) == null);
+    try testing.expect(resolveRange(.{ .suffix = 2 }, 0) == null);
 }
 
 test "misses call next with the request unchanged" {

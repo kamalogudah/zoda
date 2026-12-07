@@ -848,6 +848,12 @@ defer app.deinit();
 - Files are buffered. A file larger than `max_file_bytes` or the 1 MiB
   response limit fails with `error.BodyTooLarge`, which the transport answers
   with a generic 500. Treat that as a configuration error.
+- Single `Range: bytes=` requests accept closed (`bytes=1-3`), open-ended
+  (`bytes=2-`), and suffix (`bytes=-2`) forms. Satisfiable requests return 206
+  and `Content-Range`; unsatisfiable ranges return 416 and
+  `Content-Range: bytes */<length>`. Malformed and multiple ranges are ignored
+  in favor of the full 200 response. `If-Range` honors a matching strong ETag;
+  dates, weak tags, and non-matching validators return the full representation.
 - **Platform support:** Linux 5.6 or later. On other systems, or where
   `openat2` is missing or blocked (for example by a seccomp filter), requests
   fail with `error.ConfinementUnavailable` instead of opening files without

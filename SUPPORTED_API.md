@@ -356,7 +356,14 @@ options)` sends one file from a route through the same confined open: `path`
 is relative, `/`-separated, and checked per segment like a request path. It
 returns `false` with the response untouched for missing or refused files and
 fails with `error.BodyTooLarge` above `min(max_file_bytes, max_body_bytes)`.
-Content-Disposition, ranges, and an asset pipeline are not supported.
+Single `Range: bytes=` requests support closed, open-ended, and suffix byte
+ranges. A satisfiable range returns 206 with exact `Content-Range`; an
+unsatisfiable range returns 416 and `Content-Range: bytes */<length>`. Malformed
+and multi-range requests are ignored and receive the full 200 representation.
+`If-Range` permits a range only when it strongly matches the configured ETag;
+dates, weak tags, and mismatches receive the full representation. Range bodies
+use the same bounded buffering policy as ordinary static files.
+Content-Disposition and an asset pipeline are not supported.
 
 Session keys and their bytes must outlive the app. Use at least 32 random
 bytes per key, unique IDs, a trusted UTC clock, and HTTPS for the `__Host-`
@@ -450,8 +457,8 @@ response body limit. A directory exceeding either limit, or a scan exceeding
 4096 entries, fails closed with `error.BodyTooLarge` (generic 500). Entries are
 deterministically sorted; displayed names are HTML-escaped and link segments
 are percent-encoded. Response bodies can be streamed with
-`Response.streamBody` ([ADR-0003](adr_0003_response_streaming.md)); `static.zig`
-does not use it and there is no `Range` support. These gates and other conditional follow-ups are in
+`Response.streamBody` ([ADR-0003](adr_0003_response_streaming.md)); static
+range responses currently use the existing bounded buffering path. These gates and other conditional follow-ups are in
 [the roadmap](zoda_plan.md#6-verification-and-remaining-decisions).
 
 ## Reproducible measurements and decisions
