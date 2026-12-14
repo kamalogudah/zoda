@@ -6,8 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Least privilege: every job only checks out and builds, so the token is
-# read-only. No workflow uses secrets or needs write access. The pull_request
+# Least privilege: every job only checks out and builds, so GITHUB_TOKEN is
+# read-only. The default check and build jobs use no secrets. The dedicated
+# dunga job uses a read-only DUNGA_READ_TOKEN only on non-fork refs (never on
+# untrusted fork PRs) with persist-credentials: false. The pull_request
 # trigger (not pull_request_target) keeps fork PRs unprivileged.
 permissions:
   contents: read
@@ -55,3 +57,144 @@ jobs:
         run: zig build test-devloop --summary all
       - name: Smoke-run executable
         run: ./zig-out/bin/zoda
+
+  dunga:
+    name: Dunga HTTP/2 integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read and validate Dunga pin
+        id: pin
+        run: |
+          set -euo pipefail
+          repo="$(jq -er '.repository' dunga-pin.json)"
+          rev="$(jq -er '.revision' dunga-pin.json)"
+          if ! printf '%s' "$repo" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+            echo "::error::Invalid repository in dunga-pin.json: $repo"
+            exit 1
+          fi
+          if ! printf '%s' "$rev" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::Invalid 40-char lowercase hex revision in dunga-pin.json: $rev"
+            exit 1
+          fi
+          zoda_sha="$(git rev-parse HEAD)"
+          echo "repository=$repo" >> "$GITHUB_OUTPUT"
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+          echo "zoda_sha=$zoda_sha" >> "$GITHUB_OUTPUT"
+          echo "Zoda revision:       $zoda_sha"
+          echo "Pinned Dunga repo:   $repo"
+          echo "Pinned Dunga commit: $rev"
+      - name: Enforce pin-change PR requirements
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          NEW_REV: ${{ steps.pin.outputs.revision }}
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "$BASE_SHA:dunga-pin.json" 2>/dev/null; then
+            echo "dunga-pin.json is newly introduced in this PR; skipping pin-change diff check."
+            exit 0
+          fi
+          old_rev="$(git show "$BASE_SHA:dunga-pin.json" | jq -er '.revision')"
+          if [ "$old_rev" = "$NEW_REV" ]; then
+            echo "dunga-pin.json revision unchanged ($NEW_REV)."
+            exit 0
+          fi
+          echo "Detected Dunga pin change: $old_rev -> $NEW_REV"
+          missing=0
+          if ! printf '%s' "$PR_BODY" | grep -Fq "$old_rev"; then
+            echo "::error::Pin-change PR description must include the previous working Dunga revision ($old_rev)."
+            missing=1
+          fi
+          if ! printf '%s' "$PR_BODY" | grep -Eiq '(upstream diff|compare/[0-9a-f]{7,40}\.\.\.[0-9a-f]{7,40})'; then
+            echo "::error::Pin-change PR description must include the upstream diff (e.g. compare link or Upstream diff section)."
+            missing=1
+          fi
+          if ! printf '%s' "$PR_BODY" | grep -Eiq '(compatibility results|test-dunga)'; then
+            echo "::error::Pin-change PR description must include updated compatibility results (e.g. test-dunga results)."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Pin-change PR metadata requirements verified."
+      - name: Check Dunga checkout availability
+        id: access
+        env:
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          DUNGA_READ_TOKEN: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.DUNGA_READ_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_FORK_PR" = "true" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "reason=Untrusted fork pull request: privileged Dunga checkout credentials are not exposed." >> "$GITHUB_OUTPUT"
+          elif [ -z "$DUNGA_READ_TOKEN" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "reason=DUNGA_READ_TOKEN secret is not configured; private Dunga repository cannot be checked out." >> "$GITHUB_OUTPUT"
+          else
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Report unavailable Dunga coverage
+        if: steps.access.outputs.available != 'true'
+        run: |
+          set -euo pipefail
+          echo "::warning::Dunga HTTP/2 integration coverage unavailable: ${{ steps.access.outputs.reason }}"
+          {
+            echo "### Dunga HTTP/2 integration: coverage unavailable"
+            echo ""
+            echo "- **Status:** Skipped (coverage unavailable)"
+            echo "- **Reason:** ${{ steps.access.outputs.reason }}"
+            echo "- **Zoda revision:** \`${{ steps.pin.outputs.zoda_sha }}\`"
+            echo "- **Pinned Dunga:** \`${{ steps.pin.outputs.repository }}@${{ steps.pin.outputs.revision }}\`"
+            echo ""
+            echo "Default HTTP/1.x CI jobs remain unaffected. To enable Dunga CI on trusted refs, configure a read-only \`DUNGA_READ_TOKEN\` repository secret scoped to \`${{ steps.pin.outputs.repository }}\` contents."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Checkout pinned Dunga revision
+        if: steps.access.outputs.available == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.pin.outputs.repository }}
+          ref: ${{ steps.pin.outputs.revision }}
+          path: .dunga-src
+          token: ${{ secrets.DUNGA_READ_TOKEN }}
+          persist-credentials: false
+      - name: Set up Zig
+        if: steps.access.outputs.available == 'true'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Verify Zig version and pinned Dunga HEAD
+        if: steps.access.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          zig_ver="$(zig version)"
+          test "$zig_ver" = "${{ env.ZIG_VERSION }}"
+          dunga_sha="$(git -C .dunga-src rev-parse --verify HEAD)"
+          pinned_sha="${{ steps.pin.outputs.revision }}"
+          echo "Zig version:         $zig_ver"
+          echo "Zoda revision:       ${{ steps.pin.outputs.zoda_sha }}"
+          echo "Dunga HEAD revision: $dunga_sha"
+          echo "Pinned Dunga commit: $pinned_sha"
+          if [ "$dunga_sha" != "$pinned_sha" ]; then
+            echo "::error::Dunga HEAD ($dunga_sha) does not match pinned revision ($pinned_sha)"
+            exit 1
+          fi
+      - name: Run Dunga HTTP/2 integration tests
+        if: steps.access.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          zig build test-dunga -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all
+          {
+            echo "### Dunga HTTP/2 integration: passed"
+            echo ""
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Zoda revision | \`${{ steps.pin.outputs.zoda_sha }}\` |"
+            echo "| Dunga revision | \`${{ steps.pin.outputs.revision }}\` |"
+            echo "| Zig version | \`${{ env.ZIG_VERSION }}\` |"
+            echo "| Command | \`zig build test-dunga -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

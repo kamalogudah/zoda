@@ -43,6 +43,11 @@ pub fn build(b: *std.Build) void {
 
     // Only the experimental tests need a checkout of Dunga.
     if (b.option([]const u8, "dunga-path", "Path to a Dunga checkout")) |path| {
+        const verify_pin = b.option(
+            bool,
+            "dunga-verify-pin",
+            "Fail test-dunga unless the Dunga checkout HEAD matches dunga-pin.json",
+        ) orelse false;
         const dunga = b.createModule(.{
             .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ path, "src/root.zig" }) },
             .target = target,
@@ -56,7 +61,16 @@ pub fn build(b: *std.Build) void {
         bridge.addImport("zoda", mod);
         bridge.addImport("dunga", dunga);
         const tests = b.addTest(.{ .root_module = bridge });
-        b.step("test-dunga", "Run Dunga HTTP/2 integration tests").dependOn(&b.addRunArtifact(tests).step);
+        const test_dunga_step = b.step("test-dunga", "Run Dunga HTTP/2 integration tests");
+        if (verify_pin) {
+            if (verifyDungaPin(b, path)) |failure_msg| {
+                test_dunga_step.dependOn(&b.addFail(failure_msg).step);
+            } else {
+                test_dunga_step.dependOn(&b.addRunArtifact(tests).step);
+            }
+        } else {
+            test_dunga_step.dependOn(&b.addRunArtifact(tests).step);
+        }
     }
 
     // Here we define an executable. An executable needs to have a root module
@@ -303,4 +317,53 @@ pub fn build(b: *std.Build) void {
     //
     // Lastly, the Zig build system is relatively simple and self-contained,
     // and reading its source code will allow you to master it.
+}
+
+const DungaPin = struct {
+    repository: []const u8,
+    revision: []const u8,
+};
+
+fn isHexSha40(s: []const u8) bool {
+    if (s.len != 40) return false;
+    for (s) |c| {
+        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
+    }
+    return true;
+}
+
+fn verifyDungaPin(b: *std.Build, dunga_path: []const u8) ?[]const u8 {
+    const pin_path = b.root.join(b.allocator, "dunga-pin.json") catch @panic("OOM");
+    const raw = pin_path.root_dir.handle.readFileAlloc(
+        b.graph.io,
+        pin_path.sub_path,
+        b.allocator,
+        .limited(16 * 1024),
+    ) catch |err| {
+        return b.fmt("failed to read dunga-pin.json: {s}", .{@errorName(err)});
+    };
+    const parsed = std.json.parseFromSlice(DungaPin, b.allocator, raw, .{}) catch |err| {
+        return b.fmt("failed to parse dunga-pin.json: {s}", .{@errorName(err)});
+    };
+    const expected = parsed.value.revision;
+    if (!isHexSha40(expected)) {
+        return b.fmt("dunga-pin.json revision must be a 40-char lowercase hex SHA, got '{s}'", .{expected});
+    }
+    const result = b.runFallible(&.{ "git", "-C", dunga_path, "rev-parse", "--verify", "HEAD" }, .{
+        .stderr_behavior = .ignore,
+    });
+    const stdout = switch (result) {
+        .success => |out| out,
+        .spawn_failed => |err| return b.fmt("failed to run git to verify Dunga pin: {s}", .{@errorName(err)}),
+        .bad_exit_code => |code| return b.fmt("git rev-parse HEAD failed in '{s}' (exit code {d})", .{ dunga_path, code }),
+        else => return b.fmt("git rev-parse HEAD terminated abnormally in '{s}'", .{dunga_path}),
+    };
+    const actual = std.mem.trim(u8, stdout, " \t\r\n");
+    if (!std.mem.eql(u8, actual, expected)) {
+        return b.fmt(
+            "Dunga revision mismatch at '{s}': expected pinned {s}, found {s}",
+            .{ dunga_path, expected, actual },
+        );
+    }
+    return null;
 }

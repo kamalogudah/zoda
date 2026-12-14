@@ -12,7 +12,7 @@
 | Dunga | [4b14cc8](https://github.com/kamalogudah/dunga/tree/4b14cc8c8abc2128959efb3a9c9f8ccd762cef3f) using Zig 0.17.1 |
 | Local results recorded in #120 | 394 existing tests and 2 bridge tests passed. The normal CI job passed separately. |
 | Test boundary | [src/dunga_http.zig](src/dunga_http.zig) drives two Dunga engines in memory, one byte at a time. GET, HEAD and a 404 use successive streams on one connection. Rejection tests cover requests requiring more input, conflicting authority and host, and header limits. |
-| Build boundary | [build.zig](build.zig) exposes `zoda_dunga` and `test-dunga` with `-Ddunga-path`. It imports the source root directly. The path does not enforce a revision or build the TLS dependencies. |
+| Build boundary | [build.zig](build.zig) exposes `zoda_dunga` and `test-dunga` with `-Ddunga-path`, importing `src/root.zig` directly without TLS dependencies. [dunga-pin.json](dunga-pin.json) records the pinned revision, and `-Ddunga-verify-pin=true` enforces `HEAD` equality (omitting it preserves local override for joint development). |
 
 The tests exercise real framing, HPACK, query decoding, header conversion and `App.dispatch`. They do not establish interoperability, simultaneous stream handling, live socket behavior or production capacity. Dunga capabilities count as integrated only when exercised through Zoda. The results above are historical. Record fresh results for every candidate revision.
 
