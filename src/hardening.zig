@@ -90,6 +90,74 @@ const CountingAllocator = struct {
 const Counters = struct {
     dispatches: std.atomic.Value(usize) = .init(0),
     blocked: std.atomic.Value(usize) = .init(0),
+    stream_opens: std.atomic.Value(usize) = .init(0),
+    stream_reads: std.atomic.Value(usize) = .init(0),
+    stream_bytes_read: std.atomic.Value(usize) = .init(0),
+    stream_closes: std.atomic.Value(usize) = .init(0),
+};
+
+/// Deterministic byte pattern for streamed responses. Consecutive bytes differ
+/// by +31 mod 256, so framing markers ("0\r\n\r\n", "HTTP/1.") never appear in
+/// the payload.
+fn streamPatternByte(offset: usize) u8 {
+    return @truncate((offset *% 31) +% 17);
+}
+
+const StreamSource = struct {
+    allocator: std.mem.Allocator,
+    counters: *Counters,
+    total_len: usize,
+    pos: usize = 0,
+    fail_after: ?usize = null,
+
+    fn create(
+        allocator: std.mem.Allocator,
+        counters: *Counters,
+        total_len: usize,
+        known_length: bool,
+        fail_after: ?usize,
+    ) !response.BodyStream {
+        const self = try allocator.create(StreamSource);
+        self.* = .{
+            .allocator = allocator,
+            .counters = counters,
+            .total_len = total_len,
+            .fail_after = fail_after,
+        };
+        _ = counters.stream_opens.fetchAdd(1, .acq_rel);
+        return .{
+            .context = self,
+            .length = if (known_length) total_len else null,
+            .read = read,
+            .close = close,
+        };
+    }
+
+    fn read(context: ?*anyopaque, buffer: []u8) anyerror!usize {
+        const self: *StreamSource = @ptrCast(@alignCast(context.?));
+        if (self.fail_after) |limit| {
+            if (self.pos >= limit) return error.StreamSourceFailed;
+        }
+        const remaining = self.total_len - self.pos;
+        if (remaining == 0) return 0;
+        var n = @min(remaining, buffer.len);
+        if (self.fail_after) |limit| {
+            n = @min(n, limit - self.pos);
+        }
+        for (buffer[0..n], 0..) |*byte, i| {
+            byte.* = streamPatternByte(self.pos + i);
+        }
+        self.pos += n;
+        _ = self.counters.stream_reads.fetchAdd(1, .acq_rel);
+        _ = self.counters.stream_bytes_read.fetchAdd(n, .acq_rel);
+        return n;
+    }
+
+    fn close(context: ?*anyopaque) void {
+        const self: *StreamSource = @ptrCast(@alignCast(context.?));
+        _ = self.counters.stream_closes.fetchAdd(1, .acq_rel);
+        self.allocator.destroy(self);
+    }
 };
 
 /// Application used by every scenario. Routes:
@@ -124,6 +192,33 @@ const TestApp = struct {
             defer self.allocator.free(body);
             @memset(body, 'z');
             try res.text(200, body);
+        } else if (req.onLiteral("stream") and req.isGet()) {
+            const mode: ?struct { known_length: bool, fail: bool } = if (req.isLiteral("known"))
+                .{ .known_length = true, .fail = false }
+            else if (req.isLiteral("chunked"))
+                .{ .known_length = false, .fail = false }
+            else if (req.isLiteral("fail-known"))
+                .{ .known_length = true, .fail = true }
+            else if (req.isLiteral("fail-chunked"))
+                .{ .known_length = false, .fail = true }
+            else
+                null;
+            if (mode) |m| {
+                const fail_after: ?usize = if (m.fail) @min(self.big_body_len, 128 * 1024) else null;
+                const stream = try StreamSource.create(
+                    self.allocator,
+                    self.counters,
+                    self.big_body_len,
+                    m.known_length,
+                    fail_after,
+                );
+                res.streamBody(200, "application/octet-stream", stream) catch |err| {
+                    stream.close.?(stream.context);
+                    return err;
+                };
+            } else {
+                try res.text(404, "Not Found");
+            }
         } else if (req.isLiteral("block") and req.isGet()) {
             _ = self.counters.blocked.fetchAdd(1, .acq_rel);
             try Io.sleep(self.io, .fromSeconds(30), .awake);
@@ -265,6 +360,10 @@ pub const Client = struct {
         self.close();
     }
 
+    fn setRecvBuffer(self: *Client, bytes: c_int) !void {
+        try std.posix.setsockopt(self.stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&bytes));
+    }
+
     pub fn send(self: *Client, bytes: []const u8) !void {
         var writer = self.stream.writer(self.io, &.{});
         try writer.interface.writeAll(bytes);
@@ -356,6 +455,113 @@ pub const Client = struct {
     pub fn expectClosed(self: *Client) !void {
         if (self.start != self.end) return error.UnexpectedData;
         if (try self.fill() != 0) return error.UnexpectedData;
+    }
+
+    const StreamedHead = struct {
+        status: u16,
+        close: bool,
+        content_length: ?usize,
+        chunked: bool,
+    };
+
+    fn readStreamedHead(self: *Client) !StreamedHead {
+        const status_line = try self.readLine();
+        const http10 = std.mem.startsWith(u8, status_line, "HTTP/1.0 ");
+        if (!(http10 or std.mem.startsWith(u8, status_line, "HTTP/1.1 ")) or status_line.len < 12) return error.BadStatusLine;
+        const status = try std.fmt.parseInt(u16, status_line[9..12], 10);
+        var closing = http10;
+        var content_length: ?usize = null;
+        var chunked = false;
+        while (true) {
+            const line = try self.readLine();
+            if (line.len == 0) break;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.BadHeader;
+            const name = line[0..colon];
+            const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                if (content_length != null) return error.DuplicateContentLength;
+                content_length = try std.fmt.parseInt(usize, value, 10);
+            } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+                if (!std.ascii.eqlIgnoreCase(value, "chunked")) return error.UnexpectedTransferEncoding;
+                chunked = true;
+            } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+                closing = std.ascii.eqlIgnoreCase(value, "close");
+            }
+        }
+        if (chunked and content_length != null) return error.ConflictingFraming;
+        return .{ .status = status, .close = closing, .content_length = content_length, .chunked = chunked };
+    }
+
+    /// Reads and verifies `count` payload bytes against `streamPatternByte`
+    /// starting at `offset.*`, pausing `pause_ms` every `pause_every` bytes.
+    fn verifyPatternBytes(
+        self: *Client,
+        count: usize,
+        offset: *usize,
+        since_pause: *usize,
+        pause_every: usize,
+        pause_ms: i64,
+    ) !void {
+        var remaining = count;
+        while (remaining > 0) {
+            if (self.start == self.end and try self.fill() == 0) return error.UnexpectedClose;
+            const step = if (pause_every > 0)
+                @min(remaining, @min(self.end - self.start, pause_every - since_pause.*))
+            else
+                @min(remaining, self.end - self.start);
+            for (self.buffer[self.start..][0..step]) |byte| {
+                if (byte != streamPatternByte(offset.*)) return error.BodyMismatch;
+                offset.* += 1;
+            }
+            self.start += step;
+            remaining -= step;
+            if (pause_every > 0) {
+                since_pause.* += step;
+                if (since_pause.* >= pause_every) {
+                    since_pause.* = 0;
+                    try Io.sleep(self.io, .fromMilliseconds(pause_ms), .awake);
+                }
+            }
+        }
+    }
+
+    /// Reads a complete streamed response body (Content-Length or chunked),
+    /// verifying every byte against `streamPatternByte` with controlled pauses.
+    fn verifyStreamedBodySlow(self: *Client, head: StreamedHead, pause_every: usize, pause_ms: i64) !usize {
+        var offset: usize = 0;
+        var since_pause: usize = 0;
+        if (head.chunked) {
+            while (true) {
+                const size_line = try self.readLine();
+                const chunk_size = try std.fmt.parseInt(usize, size_line, 16);
+                if (chunk_size == 0) {
+                    const trailer = try self.readLine();
+                    if (trailer.len != 0) return error.BadChunkTrailer;
+                    break;
+                }
+                try self.verifyPatternBytes(chunk_size, &offset, &since_pause, pause_every, pause_ms);
+                const crlf = try self.readLine();
+                if (crlf.len != 0) return error.BadChunkTerminator;
+            }
+            return offset;
+        }
+        const length = head.content_length orelse return error.MissingContentLength;
+        try self.verifyPatternBytes(length, &offset, &since_pause, pause_every, pause_ms);
+        return offset;
+    }
+
+    /// Reads raw bytes until the peer closes the connection.
+    fn readAllUntilClose(self: *Client, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        while (true) {
+            if (self.start < self.end) {
+                try out.appendSlice(allocator, self.buffer[self.start..self.end]);
+                self.start = self.end;
+            }
+            if (try self.fill() == 0) break;
+        }
+        return out.toOwnedSlice(allocator);
     }
 };
 
@@ -838,4 +1044,183 @@ test "shutdown during active requests closes every connection within grace" {
         error.UnexpectedClose => {},
         else => return err,
     }
+}
+
+test "streamed responses complete intact under a slow reader" {
+    const body_len = 8 * 64 * 1024 + 123;
+    var h: Harness = undefined;
+    try h.start(.{ .shutdown_grace_period = ms(25), .write_timeout = ms(250) }, body_len);
+    defer h.deinit();
+
+    var client = try h.connect();
+    defer client.close();
+    try client.setRecvBuffer(16 * 1024);
+
+    // Pause 40 ms every 64 KiB (~320 ms total per response), proving a slow
+    // reader that keeps draining completes over multiple writes and crosses
+    // a single write_timeout budget via per-chunk deadline re-arming.
+    for ([_][]const u8{
+        "GET /stream/known HTTP/1.1\r\nHost: t\r\n\r\n",
+        "GET /stream/chunked HTTP/1.1\r\nHost: t\r\n\r\n",
+    }, 0..) |req, idx| {
+        try client.send(req);
+        const head = try client.readStreamedHead();
+        try testing.expectEqual(@as(u16, 200), head.status);
+        try testing.expect(!head.close);
+        if (idx == 0) {
+            try testing.expectEqual(@as(?usize, body_len), head.content_length);
+            try testing.expect(!head.chunked);
+        } else {
+            try testing.expectEqual(@as(?usize, null), head.content_length);
+            try testing.expect(head.chunked);
+        }
+        const verified = try client.verifyStreamedBodySlow(head, 64 * 1024, 40);
+        try testing.expectEqual(@as(usize, body_len), verified);
+    }
+
+    // Keep-alive remains usable after both streamed responses.
+    try client.send("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    const ok = try client.expectResponse(200, "ok");
+    defer ok.deinit();
+    try testing.expect(ok.close);
+    try client.expectClosed();
+
+    try testing.expectEqual(@as(usize, 2), h.counters.stream_opens.load(.acquire));
+    try testing.expectEqual(@as(usize, 2), h.counters.stream_closes.load(.acquire));
+    try testing.expectEqual(@as(usize, 2 * body_len), h.counters.stream_bytes_read.load(.acquire));
+    try testing.expect(h.counters.stream_reads.load(.acquire) >= 18);
+    try h.expectBaseline();
+    try h.stop();
+}
+
+test "a reader that stops draining a streamed response hits the per-chunk write deadline" {
+    // Larger than loopback send plus receive buffers so writes must block.
+    const body_len = 32 * 1024 * 1024;
+    var h: Harness = undefined;
+    try h.start(.{ .shutdown_grace_period = ms(25), .write_timeout = ms(250) }, body_len);
+    defer h.deinit();
+
+    for ([_][]const u8{
+        "GET /stream/known HTTP/1.1\r\nHost: t\r\n\r\n",
+        "GET /stream/chunked HTTP/1.1\r\nHost: t\r\n\r\n",
+    }, 1..) |req, expected_streams| {
+        const bytes_before = h.counters.stream_bytes_read.load(.acquire);
+        var stalled = try h.connect();
+        defer stalled.close();
+        try stalled.setRecvBuffer(4096);
+        try stalled.send(req);
+
+        // Read the response head so streaming is underway, then stop reading.
+        const head = try stalled.readStreamedHead();
+        try testing.expectEqual(@as(u16, 200), head.status);
+        try h.waitActive(1);
+
+        // Other clients continue to be served while the streamed write is blocked.
+        {
+            var healthy = try h.connect();
+            defer healthy.close();
+            try healthy.send("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+            const reply = try healthy.expectResponse(200, "ok");
+            defer reply.deinit();
+            try healthy.expectClosed();
+        }
+
+        const started = Io.Clock.Timestamp.now(h.io, .awake);
+        try h.waitActive(0);
+        try testing.expect(elapsedMs(h.io, started) < 2000);
+        try testing.expectEqual(expected_streams, h.counters.stream_opens.load(.acquire));
+        try testing.expectEqual(expected_streams, h.counters.stream_closes.load(.acquire));
+        try testing.expect(h.counters.stream_bytes_read.load(.acquire) - bytes_before < body_len);
+        try h.expectBaseline();
+    }
+
+    try h.stop();
+}
+
+test "a disconnect during a streamed body releases the source exactly once" {
+    const body_len = 32 * 1024 * 1024;
+    var h: Harness = undefined;
+    try h.start(.{ .shutdown_grace_period = ms(25) }, body_len);
+    defer h.deinit();
+
+    var expected_streams: usize = 0;
+    for ([_][]const u8{
+        "GET /stream/known HTTP/1.1\r\nHost: t\r\n\r\n",
+        "GET /stream/chunked HTTP/1.1\r\nHost: t\r\n\r\n",
+    }) |req| {
+        inline for (.{ false, true }) |use_reset| {
+            expected_streams += 1;
+            const bytes_before = h.counters.stream_bytes_read.load(.acquire);
+            var client = try h.connect();
+            try client.setRecvBuffer(4096);
+            try client.send(req);
+            const head = try client.readStreamedHead();
+            try testing.expectEqual(@as(u16, 200), head.status);
+            // Pull a small prefix so the server is mid-body before disconnect.
+            var prefix: [1024]u8 = undefined;
+            try client.readExact(&prefix);
+            if (use_reset) client.reset() else client.close();
+
+            try h.expectBaseline();
+            try testing.expectEqual(expected_streams, h.counters.stream_opens.load(.acquire));
+            try testing.expectEqual(expected_streams, h.counters.stream_closes.load(.acquire));
+            try testing.expect(h.counters.stream_bytes_read.load(.acquire) - bytes_before < body_len);
+        }
+    }
+
+    var healthy = try h.connect();
+    defer healthy.close();
+    try healthy.send("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    const reply = try healthy.expectResponse(200, "ok");
+    defer reply.deinit();
+    try healthy.expectClosed();
+    try h.expectBaseline();
+    try h.stop();
+}
+
+test "a stream source error after the head closes without a second status line" {
+    const body_len = 512 * 1024;
+    const fail_after = 128 * 1024;
+    var h: Harness = undefined;
+    try h.start(.{ .shutdown_grace_period = ms(25) }, body_len);
+    defer h.deinit();
+
+    for ([_]struct { req: []const u8, chunked: bool }{
+        .{ .req = "GET /stream/fail-known HTTP/1.1\r\nHost: t\r\n\r\n", .chunked = false },
+        .{ .req = "GET /stream/fail-chunked HTTP/1.1\r\nHost: t\r\n\r\n", .chunked = true },
+    }, 1..) |case, expected_streams| {
+        var client = try h.connect();
+        defer client.close();
+        try client.send(case.req);
+        const raw = try client.readAllUntilClose(testing.allocator);
+        defer testing.allocator.free(raw);
+
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+        // Never emit a second HTTP status line after output has started.
+        try testing.expect(std.mem.indexOf(u8, raw[15..], "HTTP/1.") == null);
+        const head_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MissingHeaderTerminator;
+        const body_bytes = raw[head_end + 4 ..];
+        try testing.expect(body_bytes.len > 0);
+        if (case.chunked) {
+            try testing.expect(std.mem.indexOf(u8, raw[0..head_end], "transfer-encoding: chunked") != null or
+                std.mem.indexOf(u8, raw[0..head_end], "Transfer-Encoding: chunked") != null);
+            try testing.expect(std.mem.indexOf(u8, body_bytes, "0\r\n\r\n") == null);
+        } else {
+            try testing.expect(body_bytes.len < body_len);
+        }
+
+        try h.expectBaseline();
+        try testing.expectEqual(expected_streams, h.counters.stream_opens.load(.acquire));
+        try testing.expectEqual(expected_streams, h.counters.stream_closes.load(.acquire));
+        try testing.expectEqual(expected_streams * fail_after, h.counters.stream_bytes_read.load(.acquire));
+    }
+
+    var healthy = try h.connect();
+    defer healthy.close();
+    try healthy.send("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    const reply = try healthy.expectResponse(200, "ok");
+    defer reply.deinit();
+    try healthy.expectClosed();
+    try h.expectBaseline();
+    try h.stop();
 }

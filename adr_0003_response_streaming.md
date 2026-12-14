@@ -114,6 +114,13 @@ not available":
 ## 4. Consequences
 
 - `SUPPORTED_API.md` lists streaming as supported with the limits above.
-- `src/hardening.zig`'s slow-reader scenario should be extended to a streamed
-  body; the per-chunk deadline is covered by transport unit tests only.
+- `src/hardening.zig` now exercises streamed responses (both `Content-Length`
+  and `Transfer-Encoding: chunked`) over real loopback sockets with constrained
+  client receive buffers: slow-reader completion across multiple chunks,
+  stalled-reader per-chunk write deadline enforcement, mid-body disconnect and
+  TCP reset cleanup, and post-head source errors without a second status line
+  (issue #113). Verified locally on Zig `0.17.1` with
+  `zig build test-hardening -Doptimize=ReleaseSafe --summary all` (15/15
+  passed) and `zig build test --summary all` (398/398 passed); CI runs the same
+  hardening step in `.github/workflows/ci.yml`.
 - ADR-0001 §4.2.5 and ADR-0002 §5.1 are superseded by this ADR.
