@@ -41,6 +41,24 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    // Only the experimental tests need a checkout of Dunga.
+    if (b.option([]const u8, "dunga-path", "Path to a Dunga checkout")) |path| {
+        const dunga = b.createModule(.{
+            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ path, "src/root.zig" }) },
+            .target = target,
+            .optimize = optimize,
+        });
+        const bridge = b.addModule("zoda_dunga", .{
+            .root_source_file = b.path("src/dunga_http.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        bridge.addImport("zoda", mod);
+        bridge.addImport("dunga", dunga);
+        const tests = b.addTest(.{ .root_module = bridge });
+        b.step("test-dunga", "Run Dunga HTTP/2 integration tests").dependOn(&b.addRunArtifact(tests).step);
+    }
+
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function
     // to the module defined above, it's sometimes preferable to split business
