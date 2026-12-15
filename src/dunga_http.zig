@@ -2,10 +2,16 @@
 const std = @import("std");
 const zoda = @import("zoda");
 pub const dunga = @import("dunga");
+pub const driver = @import("dunga_h2_driver.zig");
 const Engine = dunga.http2.Engine;
 const Field = dunga.engine.Field;
 const message = dunga.http.message;
 const eql = std.mem.eql;
+
+pub const HandleOptions = struct {
+    limits: zoda.request.Limits = .default,
+    handler_hooks: ?zoda.transport.HandlerHooks = null,
+};
 
 fn methodOf(raw: []const u8) !zoda.request.Method {
     inline for (@typeInfo(zoda.request.Method).@"enum".field_names) |field| {
@@ -18,6 +24,12 @@ fn methodOf(raw: []const u8) !zoda.request.Method {
 /// Handle a borrowed HEADERS event before polling again. On error the driver
 /// must reset the stream or close the connection. Never replay the route.
 pub fn handle(allocator: std.mem.Allocator, app: anytype, server: *Engine, event: dunga.engine.HeadersEvent, limits: zoda.request.Limits) !void {
+    return handleWithOptions(allocator, app, server, event, .{ .limits = limits });
+}
+
+/// Same as `handle`, with optional handler lifecycle hooks for runtime stats.
+pub fn handleWithOptions(allocator: std.mem.Allocator, app: anytype, server: *Engine, event: dunga.engine.HeadersEvent, options: HandleOptions) !void {
+    const limits = options.limits;
     if (!event.end_stream or event.is_trailers) return error.UnsupportedRequest;
     const head = try message.validateRequestFields(event.fields);
     if (head.is_connect or (head.content_length orelse 0) != 0) return error.UnsupportedRequest;
@@ -42,7 +54,14 @@ pub fn handle(allocator: std.mem.Allocator, app: anytype, server: *Engine, event
     headers[count] = .{ .name = "host", .value = host orelse return error.MissingHost };
     try storage.copyHeaders(headers[0 .. count + 1]);
     var req = storage.requestView(method);
-    var res = try app.dispatch(&req);
+    var res = blk: {
+        if (options.handler_hooks) |hooks| {
+            hooks.begin(hooks.context);
+            defer hooks.end(hooks.context);
+            break :blk try app.dispatch(&req);
+        }
+        break :blk try app.dispatch(&req);
+    };
     defer res.deinit();
     if (res.stream != null or res.status_code < 200) return error.UnsupportedResponse;
 
@@ -169,4 +188,8 @@ test "reject incomplete or ambiguous requests before dispatch" {
     event.fields = event.fields[0..4];
     try testing.expectError(error.TooManyHeaders, handle(testing.allocator, &app, &server, event, .{ .max_headers = 0 }));
     try testing.expectError(error.HeaderBytesExceeded, handle(testing.allocator, &app, &server, event, .{ .header_bytes = 3 }));
+}
+
+test {
+    _ = driver;
 }

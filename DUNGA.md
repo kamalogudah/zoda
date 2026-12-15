@@ -10,6 +10,7 @@ DUNGA_REV="$(jq -r .revision dunga-pin.json)"
 git clone https://github.com/kamalogudah/dunga.git ../dunga
 git -C ../dunga switch --detach "$DUNGA_REV"
 zig build test-dunga -Ddunga-path=../dunga -Ddunga-verify-pin=true --summary all
+zig build test-dunga-smoke -Ddunga-path=../dunga -Ddunga-verify-pin=true --summary all
 zig build test
 ```
 
@@ -21,30 +22,67 @@ building TLS dependencies. The ordinary Zoda build (`zig build`, `zig build
 test`) and HTTP/1.x listener are unchanged and require no Dunga credentials, TLS
 toolchain, or network fetch.
 
-The test passes one byte at a time between Dunga client and server engines.
-After the HTTP/2 handshake, three streams exercise GET, HEAD and Zoda’s
-default 404. The client checks the decoded response and stream completion.
-The rejection tests cover incomplete requests, conflicting Host and
-authority, and Zoda header limits.
+## Live loopback prior-knowledge (h2c) example and driver
+
+The live TCP driver lives in [`src/dunga_h2_driver.zig`](src/dunga_h2_driver.zig)
+(exported as `zoda_dunga.driver`), keeping [`src/dunga_http.zig`](src/dunga_http.zig)
+focused on request/response bridging and keeping cleartext HTTP/2 testing
+strictly separate from Zoda’s default HTTP/1.x listener (`src/server.zig`).
+
+- **Loopback-only prior-knowledge (h2c)**: `driver.serve` rejects non-loopback
+  listeners (`error.LoopbackRequired`) and excludes HTTP/1.1 `Upgrade`
+  (connections must begin with the RFC 9113 HTTP/2 client connection preface).
+- **Exclusive engine ownership & backpressure**: Each connection owns one
+  `dunga.http2.Engine`, retains every unconsumed input suffix across partial
+  reads/writes, and waits in `poll` only for relevant socket readiness, shutdown
+  wakeup, or deadlines.
+- **Runtime policies from `zoda.server.Config`**: Enforces `max_connections`
+  admission and `server.Stats` (including active/completed handler counters),
+  `header_timeout`, `keep_alive_idle_timeout`, `write_timeout`,
+  `max_requests_per_connection`, and graceful `GOAWAY` + drain within
+  `shutdown_grace_period`.
+- **Current scope (Milestone 3)**: Small buffered responses and requests ending
+  in `HEADERS` only. On output or dispatch error, the driver aborts the affected
+  stream or closes the connection without replaying application work.
+
+Run the loopback example on `127.0.0.1:8080`:
+
+```sh
+zig build run-dunga-h2 -Ddunga-path=../dunga
+```
+
+Verify with independent HTTP/2 clients (confirming `HTTP2` in `curl -V`):
+
+```sh
+curl -V
+curl --http2-prior-knowledge -i 'http://127.0.0.1:8080/hello?name=Zone%2001'
+curl --http2-prior-knowledge -I 'http://127.0.0.1:8080/hello?name=Zone%2001'
+nghttp -nv http://127.0.0.1:8080/missing
+```
+
+Or run the automated smoke test (which starts `dunga-h2`, checks `curl -V`, runs
+the requests above plus a `HEAD` frame check, sends `SIGTERM`, and asserts zero
+active connections, handlers, and allocator leaks):
+
+```sh
+zig build test-dunga-smoke -Ddunga-path=../dunga -Ddunga-verify-pin=true --summary all
+```
 
 ## Driver contract
 
 With the option enabled, the build exposes the experimental module
 `zoda_dunga`. Use its `dunga.http2.Engine` to avoid duplicate module types.
 Pass each complete request HEADERS event to
-`handle(allocator, &app, &server, headers, limits)` before polling again.
-The bridge validates fields, converts authority to Host, parses the target
-and calls `App.dispatch`. Dunga owns HPACK and frame encoding. The caller
-owns connection setup, engine lifetime and output draining.
+`handle(allocator, &app, &server, headers, limits)` (or `handleWithOptions` for
+handler lifecycle hooks) before polling again. The bridge validates fields,
+converts authority to Host, parses the target and calls `App.dispatch`. Dunga
+owns HPACK and frame encoding. The caller owns connection setup, engine lifetime
+and output draining.
 
-This is an in-memory experiment. It bypasses the standard listener and
-its transport policies. Keep it off public sockets. It supports origin-form
-requests ending in HEADERS and small buffered responses only. Request DATA,
-trailers, CONNECT, streaming responses, HTTP/3 and TLS are outside this test.
-On any error, reset the stream or close the connection. A partial send or
-WouldBlock may follow application side effects or queued headers. Never
-retry dispatch. A live driver would need resumable writes, body flow control,
-cancellation, deadlines and equivalent host and request protections.
+Request DATA, trailers, CONNECT, streaming responses, HTTP/3 and TLS remain
+outside Milestone 3. On any error, reset the stream or close the connection. A
+partial send or WouldBlock may follow application side effects or queued
+headers. Never retry dispatch.
 
 ## Dependency pin and `build.zig.zon` evaluation
 

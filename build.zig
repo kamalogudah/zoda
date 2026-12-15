@@ -62,7 +62,7 @@ pub fn build(b: *std.Build) void {
         bridge.addImport("dunga", dunga);
         const tests = b.addTest(.{ .root_module = bridge });
         const test_dunga_step = b.step("test-dunga", "Run Dunga HTTP/2 integration tests");
-        if (verify_pin) {
+        const verify_pin_step: ?*std.Build.Step = if (verify_pin) blk: {
             const verify_exe = b.addExecutable(.{
                 .name = "verify-dunga-pin",
                 .root_module = b.createModule(.{
@@ -76,9 +76,41 @@ pub fn build(b: *std.Build) void {
             verify_run.addArg(path);
             // Always rerun: the result depends on the Dunga checkout's git HEAD.
             verify_run.has_side_effects = true;
-            tests.step.dependOn(&verify_run.step);
-        }
+            break :blk &verify_run.step;
+        } else null;
+        if (verify_pin_step) |vs| tests.step.dependOn(vs);
         test_dunga_step.dependOn(&b.addRunArtifact(tests).step);
+
+        const dunga_h2_exe = b.addExecutable(.{
+            .name = "dunga-h2",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/dunga_h2.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "zoda", .module = mod },
+                    .{ .name = "zoda_dunga", .module = bridge },
+                },
+            }),
+        });
+        const dunga_h2_run = b.addRunArtifact(dunga_h2_exe);
+        dunga_h2_run.addPassthruArgs();
+        const run_dunga_h2_step = b.step(
+            "run-dunga-h2",
+            "Run the loopback prior-knowledge HTTP/2 (h2c) example on 127.0.0.1:8080",
+        );
+        run_dunga_h2_step.dependOn(&dunga_h2_run.step);
+
+        const dunga_smoke_step = b.step(
+            "test-dunga-smoke",
+            "Run independent curl and nghttp smoke tests against the loopback h2c example",
+        );
+        const smoke_cmd = b.addSystemCommand(&.{ "bash", "scripts/smoke_dunga_h2.sh" });
+        smoke_cmd.setCwd(b.path("."));
+        smoke_cmd.addArtifactArg(dunga_h2_exe);
+        smoke_cmd.has_side_effects = true;
+        if (verify_pin_step) |vs| smoke_cmd.step.dependOn(vs);
+        dunga_smoke_step.dependOn(&smoke_cmd.step);
     }
 
     // Here we define an executable. An executable needs to have a root module

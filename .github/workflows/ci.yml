@@ -183,11 +183,22 @@ jobs:
             echo "::error::Dunga HEAD ($dunga_sha) does not match pinned revision ($pinned_sha)"
             exit 1
           fi
-      - name: Run Dunga HTTP/2 integration tests
+      - name: Install independent HTTP/2 test clients
+        if: steps.access.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nghttp2-client
+          curl -V | head -n 4
+          nghttp --version
+      - name: Run Dunga HTTP/2 integration and smoke tests
         if: steps.access.outputs.available == 'true'
         run: |
           set -euo pipefail
           zig build test-dunga -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all
+          zig build test-dunga-smoke -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all
+          curl_ver="$(curl -V | head -n 1)"
+          nghttp_ver="$(nghttp --version)"
           {
             echo "### Dunga HTTP/2 integration: passed"
             echo ""
@@ -196,5 +207,8 @@ jobs:
             echo "| Zoda revision | \`${{ steps.pin.outputs.zoda_sha }}\` |"
             echo "| Dunga revision | \`${{ steps.pin.outputs.revision }}\` |"
             echo "| Zig version | \`${{ env.ZIG_VERSION }}\` |"
-            echo "| Command | \`zig build test-dunga -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all\` |"
+            echo "| curl | \`$curl_ver\` |"
+            echo "| nghttp | \`$nghttp_ver\` |"
+            echo "| Integration tests | \`zig build test-dunga -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all\` |"
+            echo "| Independent smoke test | \`zig build test-dunga-smoke -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all\` |"
           } >> "$GITHUB_STEP_SUMMARY"
