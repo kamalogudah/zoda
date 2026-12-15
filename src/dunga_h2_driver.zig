@@ -200,7 +200,7 @@ const WakePipe = struct {
         if (comptime builtin.os.tag == .linux) {
             var fds: [2]posix.fd_t = undefined;
             const rc = std.os.linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true });
-            switch (posix.errno(rc)) {
+            switch (std.os.linux.errno(rc)) {
                 .SUCCESS => return .{ .read_fd = fds[0], .write_fd = fds[1] },
                 else => return error.Unexpected,
             }
@@ -327,7 +327,7 @@ const SignalPipe = struct {
         if (comptime builtin.os.tag == .linux) {
             var fds: [2]posix.fd_t = undefined;
             const rc = std.os.linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true });
-            switch (posix.errno(rc)) {
+            switch (std.os.linux.errno(rc)) {
                 .SUCCESS => return .{ .read_fd = fds[0], .write_fd = fds[1] },
                 else => return error.Unexpected,
             }
@@ -344,7 +344,7 @@ const SignalPipe = struct {
         var buf: [64]u8 = undefined;
         while (true) {
             const rc = std.os.linux.read(self.read_fd, &buf, buf.len);
-            switch (posix.errno(rc)) {
+            switch (std.os.linux.errno(rc)) {
                 .SUCCESS => if (rc == 0) break,
                 .INTR => continue,
                 else => break,
@@ -468,6 +468,55 @@ fn durationToNs(d: Io.Clock.Duration) ?dunga.engine.Duration {
     return @intCast(@min(d.raw.nanoseconds, std.math.maxInt(u64)));
 }
 
+pub const ReadOutcome = union(enum) {
+    bytes: usize,
+    eof,
+    would_block,
+    closed,
+};
+
+pub const WriteOutcome = union(enum) {
+    written: usize,
+    would_block,
+    closed,
+};
+
+pub const FlushOutcome = enum {
+    flushed,
+    would_block,
+    closed,
+};
+
+pub const RawSocketIo = struct {
+    raw_fd: posix.fd_t,
+
+    pub fn fd(self: *const RawSocketIo) posix.fd_t {
+        return self.raw_fd;
+    }
+
+    pub fn tryRead(self: *RawSocketIo, buf: []u8) ReadOutcome {
+        return tryReadNonBlocking(self.raw_fd, buf);
+    }
+
+    pub fn tryWrite(self: *RawSocketIo, buf: []const u8) WriteOutcome {
+        return tryWriteNonBlocking(self.raw_fd, buf);
+    }
+
+    pub fn tryFlush(_: *RawSocketIo) FlushOutcome {
+        return .flushed;
+    }
+
+    pub fn hasPendingWrite(_: *const RawSocketIo) bool {
+        return false;
+    }
+
+    pub fn hasBufferedRead(_: *const RawSocketIo) bool {
+        return false;
+    }
+
+    pub fn onPollReadable(_: *RawSocketIo) void {}
+};
+
 fn serveConnection(
     comptime AppType: type,
     allocator: std.mem.Allocator,
@@ -479,7 +528,40 @@ fn serveConnection(
     options: DriverOptions,
     stats: *server.Stats,
 ) !void {
-    const fd = connection.stream.socket.handle;
+    var raw_io: RawSocketIo = .{ .raw_fd = connection.stream.socket.handle };
+    return serveH2Stream(
+        AppType,
+        RawSocketIo,
+        allocator,
+        io,
+        &raw_io,
+        &connection.draining,
+        wake_fd,
+        app,
+        config,
+        options,
+        stats,
+    );
+}
+
+/// Drives one HTTP/2 connection over `stream_io` (either raw TCP for h2c or a
+/// TLS stream adapter for negotiated `h2`). Owns the Dunga `http2.Engine`,
+/// `bridge.Session`, bounded concurrent handler pool, and flow-control/deadline
+/// loop until the connection closes or drains cleanly.
+pub fn serveH2Stream(
+    comptime AppType: type,
+    comptime StreamIoType: type,
+    allocator: std.mem.Allocator,
+    io: Io,
+    stream_io: *StreamIoType,
+    draining: *const std.atomic.Value(bool),
+    wake_fd: posix.fd_t,
+    app: *const AppType,
+    config: server.Config,
+    options: DriverOptions,
+    stats: *server.Stats,
+) !void {
+    const fd = stream_io.fd();
     var mono = MonotonicClock.init(io);
     const header_timeout_ns = durationToNs(config.header_timeout);
     const body_timeout_ns = durationToNs(config.body_read_timeout);
@@ -594,7 +676,7 @@ fn serveConnection(
         }
 
         // 1. Initiate graceful GOAWAY on server shutdown.
-        if (connection.draining.load(.acquire) and !goaway_sent and !closing) {
+        if (draining.load(.acquire) and !goaway_sent and !closing) {
             switch (engine.state()) {
                 .initial, .ready => {
                     _ = engine.send(.{ .goaway = .{
@@ -650,7 +732,7 @@ fn serveConnection(
         }
 
         var write_blocked = false;
-        const has_output_to_send = out_start < out_end or engine.hasPendingOutput() or session.hasPendingOutputWork();
+        const has_output_to_send = out_start < out_end or engine.hasPendingOutput() or session.hasPendingOutputWork() or stream_io.hasPendingWrite();
         if (has_output_to_send and write_deadline_ns == null) {
             if (write_timeout_ns) |dur| {
                 write_deadline_ns = dunga.engine.addDuration(mono.now(), dur);
@@ -658,7 +740,7 @@ fn serveConnection(
         }
         if (out_start < out_end) {
             const to_write = @min(options.max_write_chunk, out_end - out_start);
-            switch (tryWriteNonBlocking(fd, out_buf[out_start..][0..to_write])) {
+            switch (stream_io.tryWrite(out_buf[out_start..][0..to_write])) {
                 .written => |n| {
                     out_start += n;
                     if (out_start == out_end) {
@@ -667,10 +749,26 @@ fn serveConnection(
                     }
                     made_progress = true;
                     _ = fillOutBuf(&engine, &out_buf, &out_start, &out_end, options.max_write_chunk);
-                    if (out_start == out_end and !engine.hasPendingOutput() and !session.hasPendingOutputWork()) {
+                    if (out_start == out_end and !engine.hasPendingOutput() and !session.hasPendingOutputWork() and !stream_io.hasPendingWrite()) {
                         write_deadline_ns = null;
                     } else if (write_timeout_ns) |dur| {
                         write_deadline_ns = dunga.engine.addDuration(mono.now(), dur);
+                    }
+                    if (stream_io.hasPendingWrite()) {
+                        write_blocked = true;
+                    }
+                },
+                .would_block => {
+                    write_blocked = true;
+                },
+                .closed => return,
+            }
+        } else if (stream_io.hasPendingWrite()) {
+            switch (stream_io.tryFlush()) {
+                .flushed => {
+                    made_progress = true;
+                    if (!engine.hasPendingOutput() and !session.hasPendingOutputWork()) {
+                        write_deadline_ns = null;
                     }
                 },
                 .would_block => {
@@ -684,7 +782,7 @@ fn serveConnection(
 
         // 4. If closing or engine reached terminal state, finish flushing output then exit.
         if (closing or engine.state() == .closed or engine.state() == .canceled) {
-            if (out_start == out_end and !engine.hasPendingOutput()) return;
+            if (out_start == out_end and !engine.hasPendingOutput() and !stream_io.hasPendingWrite()) return;
             if (made_progress) continue;
         }
 
@@ -811,7 +909,7 @@ fn serveConnection(
             session.abortIncompleteBodies();
             if (in_flight_handlers == 0 and !session.hasPendingOutputWork() and !session.hasReadyDispatch()) {
                 closing = true;
-                if (out_start == out_end and !engine.hasPendingOutput()) return;
+                if (out_start == out_end and !engine.hasPendingOutput() and !stream_io.hasPendingWrite()) return;
             }
         }
 
@@ -854,11 +952,35 @@ fn serveConnection(
             in_end = len;
         }
 
-        const want_write = write_blocked or out_start < out_end or engine.hasPendingOutput();
+        const want_write = write_blocked or out_start < out_end or engine.hasPendingOutput() or stream_io.hasPendingWrite();
         const input_stalled_on_output = (in_start < in_end) and engine.hasPendingOutput();
         const want_read = !closing and !peer_eof and !input_stalled_on_output and (in_end < in_buf.len);
         const want_handler_wake = in_flight_handlers > 0;
         if (!want_read and !want_write and !want_handler_wake) return;
+
+        if (want_read and stream_io.hasBufferedRead()) {
+            if (in_start > 0) {
+                const len = in_end - in_start;
+                if (len > 0) {
+                    std.mem.copyForwards(u8, in_buf[0..len], in_buf[in_start..in_end]);
+                }
+                in_start = 0;
+                in_end = len;
+            }
+            const to_read = @min(options.max_read_chunk, in_buf.len - in_end);
+            switch (stream_io.tryRead(in_buf[in_end..][0..to_read])) {
+                .bytes => |n| {
+                    in_end += n;
+                    continue;
+                },
+                .eof => {
+                    peer_eof = true;
+                    continue;
+                },
+                .would_block => {},
+                .closed => return,
+            }
+        }
 
         var earliest: ?dunga.engine.Instant = write_deadline_ns;
         if (!closing) {
@@ -892,6 +1014,7 @@ fn serveConnection(
 
         const sock_revents = fds[0].revents;
         if (want_read and (sock_revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) != 0) {
+            stream_io.onPollReadable();
             if (in_start > 0) {
                 const len = in_end - in_start;
                 if (len > 0) {
@@ -901,7 +1024,7 @@ fn serveConnection(
                 in_end = len;
             }
             const to_read = @min(options.max_read_chunk, in_buf.len - in_end);
-            switch (tryReadNonBlocking(fd, in_buf[in_end..][0..to_read])) {
+            switch (stream_io.tryRead(in_buf[in_end..][0..to_read])) {
                 .bytes => |n| in_end += n,
                 .eof => peer_eof = true,
                 .would_block => {},
@@ -955,13 +1078,6 @@ fn pollSockets(fds: []posix.pollfd, timeout_ms: i32) error{ Interrupted, Unexpec
     };
 }
 
-const ReadOutcome = union(enum) {
-    bytes: usize,
-    eof,
-    would_block,
-    closed,
-};
-
 fn tryReadNonBlocking(fd: posix.fd_t, buf: []u8) ReadOutcome {
     while (true) {
         const rc = posix.system.recvfrom(fd, buf.ptr, buf.len, posix.MSG.DONTWAIT, null, null);
@@ -977,12 +1093,6 @@ fn tryReadNonBlocking(fd: posix.fd_t, buf: []u8) ReadOutcome {
         }
     }
 }
-
-const WriteOutcome = union(enum) {
-    written: usize,
-    would_block,
-    closed,
-};
 
 fn tryWriteNonBlocking(fd: posix.fd_t, buf: []const u8) WriteOutcome {
     while (true) {
@@ -1709,7 +1819,6 @@ test "write timeout closes connection when peer stops reading" {
     try testing.expectEqual(@as(usize, 0), stats.active.load(.acquire));
     try testing.expectEqual(@as(usize, 0), stats.handlers_active.load(.acquire));
 }
-
 
 test "M4 live TCP: multiplexed interleaved DATA, mid-body reset, slow reader, and bounded concurrent handlers" {
     const MuxApp = struct {

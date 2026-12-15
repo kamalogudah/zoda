@@ -14,6 +14,14 @@ const std = @import("std");
 const zoda = @import("zoda");
 pub const dunga = @import("dunga");
 pub const driver = @import("dunga_h2_driver.zig");
+pub const tls_server = @import("dunga_tls_server.zig");
+pub const serve = tls_server.serve;
+pub const ServeConfig = tls_server.ServeConfig;
+pub const TlsConfig = tls_server.TlsConfig;
+pub const CertificateSource = tls_server.CertificateSource;
+pub const ProtocolConfig = tls_server.ProtocolConfig;
+pub const TlsStats = tls_server.TlsStats;
+pub const StartupError = tls_server.StartupError;
 
 const Engine = dunga.http2.Engine;
 const Field = dunga.engine.Field;
@@ -2303,4 +2311,5 @@ test "M4: streamed response (BodyStream) with blocked writes, late-result cancel
 
 test {
     _ = driver;
+    _ = tls_server;
 }

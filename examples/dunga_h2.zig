@@ -42,7 +42,7 @@ fn installSignalPipe() ![2]posix.fd_t {
     var fds: [2]posix.fd_t = undefined;
     if (comptime builtin.os.tag == .linux) {
         const rc = std.os.linux.pipe2(&fds, .{ .CLOEXEC = true });
-        if (posix.errno(rc) != .SUCCESS) return error.Unexpected;
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.Unexpected;
     } else {
         return error.Unsupported;
     }

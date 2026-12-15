@@ -11,16 +11,61 @@ git clone https://github.com/kamalogudah/dunga.git ../dunga
 git -C ../dunga switch --detach "$DUNGA_REV"
 zig build test-dunga -Ddunga-path=../dunga -Ddunga-verify-pin=true --summary all
 zig build test-dunga-smoke -Ddunga-path=../dunga -Ddunga-verify-pin=true --summary all
+zig build test-dunga-tls-smoke -Ddunga-path=../dunga -Ddunga-verify-pin=true --summary all
 zig build test
 ```
 
 For local joint development against an existing or modified Dunga checkout, omit
 `-Ddunga-verify-pin=true` and pass `-Ddunga-path=../dunga` directly. That uses
-the source at that path without enforcing the pinned `HEAD`. The build imports
-Dunga’s source root (`src/root.zig`) directly for the HTTP/2 engine, without
-building TLS dependencies. The ordinary Zoda build (`zig build`, `zig build
-test`) and HTTP/1.x listener are unchanged and require no Dunga credentials, TLS
-toolchain, or network fetch.
+the source at that path without enforcing the pinned `HEAD`. When `-Ddunga-path`
+is passed, `build.zig` wires Dunga's pinned `ztls` (`v0.3.0`, AWS-LC `libssl`)
+TLS backend via a lazy `build.zig.zon` dependency. The ordinary Zoda build
+(`zig build`, `zig build test`) and HTTP/1.x listener (`zoda.server.serve`) are
+unchanged and require no Dunga credentials, TLS toolchain, or network fetch.
+
+## Opt-in TLS, ALPN, and explicit HTTP/1.1 fallback (`zoda_dunga.serve`)
+
+The opt-in TLS TCP entry point lives in
+[`src/dunga_tls_server.zig`](src/dunga_tls_server.zig) and is exported as
+`zoda_dunga.serve`:
+
+```zig
+try zoda_dunga.serve(App, allocator, io, &listener, &app, .{
+    .server = config,
+    .tls = .{
+        .certificate = .{ .files = .{
+            .cert_path = "server.pem",
+            .key_path = "server-key.pem",
+        } },
+    },
+    .protocols = .{ .http2 = true, .http1_fallback = true },
+});
+```
+
+- **TLS backend**: Uses Dunga's supported `ztls` (`v0.3.0` / AWS-LC `libssl`)
+  backend with TLS 1.3 by default (TLS 1.2 with ECDHE+AEAD suites opt-in; TLS
+  1.0/1.1 rejected at startup) and enforces `handshake_timeout` (defaulting to
+  `server.header_timeout`).
+- **Protocol matrix & ALPN routing**:
+  - Negotiated `h2` (when `protocols.http2 == true`) routes to Dunga's
+    multiplexed HTTP/2 driver (`dunga_h2_driver.serveH2Stream`) over the
+    established TLS stream. Malformed HTTP/2 traffic is rejected by Dunga and
+    never reinterpreted or retried as HTTP/1.1.
+  - Negotiated `http/1.1` (when `protocols.http1_fallback == true`) routes to
+    Zoda's existing HTTP/1.x transport (`zoda.transport.serveConnection`) over
+    the established TLS stream.
+  - Absent ALPN is fail-closed by default (`allow_absent_alpn_http1 == false`),
+    closing the connection with zero requests dispatched.
+  - Unsupported ALPN is rejected during the TLS handshake with
+    `no_application_protocol` and zero requests dispatched.
+  - Unsupported protocol/TLS/certificate combinations are rejected at startup.
+
+Run the TLS/ALPN example or its independent `curl`/`nghttp` smoke test:
+
+```sh
+zig build run-dunga-tls -Ddunga-path=../dunga
+zig build test-dunga-tls-smoke -Ddunga-path=../dunga -Ddunga-verify-pin=true --summary all
+```
 
 ## Live loopback prior-knowledge (h2c) example and driver
 

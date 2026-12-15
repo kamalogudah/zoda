@@ -53,6 +53,16 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         });
+        const ztls_dep = b.dependency("ztls", .{
+            .target = target,
+            .optimize = optimize,
+            .impl = .libssl,
+        });
+        const ztls_mod = ztls_dep.module("ztls");
+        dunga.addImport("ztls", ztls_mod);
+        const aws_lc_c = ztls_mod.import_table.get("c") orelse @panic("ztls missing AWS-LC C import");
+        dunga.addImport("aws_lc_c", aws_lc_c);
+
         const bridge = b.addModule("zoda_dunga", .{
             .root_source_file = b.path("src/dunga_http.zig"),
             .target = target,
@@ -60,6 +70,21 @@ pub fn build(b: *std.Build) void {
         });
         bridge.addImport("zoda", mod);
         bridge.addImport("dunga", dunga);
+        bridge.addAnonymousImport("dunga_test_ca_pem", .{
+            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ path, "src/tls/testdata/ca.pem" }) },
+        });
+        bridge.addAnonymousImport("dunga_test_server_pem", .{
+            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ path, "src/tls/testdata/server.pem" }) },
+        });
+        bridge.addAnonymousImport("dunga_test_server_key_pem", .{
+            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ path, "src/tls/testdata/server-key.pem" }) },
+        });
+        bridge.addAnonymousImport("dunga_test_selfsigned_pem", .{
+            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ path, "src/tls/testdata/selfsigned.pem" }) },
+        });
+        bridge.addAnonymousImport("dunga_test_selfsigned_key_pem", .{
+            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ path, "src/tls/testdata/selfsigned-key.pem" }) },
+        });
         const tests = b.addTest(.{ .root_module = bridge });
         const test_dunga_step = b.step("test-dunga", "Run Dunga HTTP/2 integration tests");
         const verify_pin_step: ?*std.Build.Step = if (verify_pin) blk: {
@@ -111,6 +136,40 @@ pub fn build(b: *std.Build) void {
         smoke_cmd.has_side_effects = true;
         if (verify_pin_step) |vs| smoke_cmd.step.dependOn(vs);
         dunga_smoke_step.dependOn(&smoke_cmd.step);
+
+        const dunga_tls_exe = b.addExecutable(.{
+            .name = "dunga-tls",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/dunga_tls.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "zoda", .module = mod },
+                    .{ .name = "zoda_dunga", .module = bridge },
+                },
+            }),
+        });
+        const dunga_tls_run = b.addRunArtifact(dunga_tls_exe);
+        dunga_tls_run.addPassthruArgs();
+        const run_dunga_tls_step = b.step(
+            "run-dunga-tls",
+            "Run the TLS/ALPN (h2 + explicit http/1.1 fallback) example on 127.0.0.1:8443",
+        );
+        run_dunga_tls_step.dependOn(&dunga_tls_run.step);
+
+        const dunga_tls_smoke_step = b.step(
+            "test-dunga-tls-smoke",
+            "Run independent curl and nghttp TLS/ALPN smoke tests against the dunga-tls example",
+        );
+        const tls_smoke_cmd = b.addSystemCommand(&.{ "bash", "scripts/smoke_dunga_tls.sh" });
+        tls_smoke_cmd.setCwd(b.path("."));
+        tls_smoke_cmd.addArtifactArg(dunga_tls_exe);
+        tls_smoke_cmd.addArg(b.pathJoin(&.{ path, "src/tls/testdata/ca.pem" }));
+        tls_smoke_cmd.addArg(b.pathJoin(&.{ path, "src/tls/testdata/server.pem" }));
+        tls_smoke_cmd.addArg(b.pathJoin(&.{ path, "src/tls/testdata/server-key.pem" }));
+        tls_smoke_cmd.has_side_effects = true;
+        if (verify_pin_step) |vs| tls_smoke_cmd.step.dependOn(vs);
+        dunga_tls_smoke_step.dependOn(&tls_smoke_cmd.step);
     }
 
     // Here we define an executable. An executable needs to have a root module

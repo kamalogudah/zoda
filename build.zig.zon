@@ -32,6 +32,14 @@
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
     .dependencies = .{
+        // Lazy TLS backend used only when `-Ddunga-path` is passed (matching
+        // Dunga's pinned ztls/AWS-LC backend). Default HTTP/1.x builds never
+        // fetch or compile this dependency.
+        .ztls = .{
+            .url = "git+https://github.com/lalinsky/ztls?ref=v0.3.0#4acfdd9f4669d81bce21a6928ce47049fbab15d0",
+            .hash = "ztls-0.3.0-kXOuzj8SDAB7mQ_mZkFaaacBRjQeumq5V_ijzOmmEaF_",
+            .lazy = true,
+        },
         // See `zig fetch --save <url>` for a command-line interface for adding dependencies.
         //.example = .{
         //    // When updating this field to a new URL, be sure to delete the corresponding
