@@ -33,6 +33,11 @@ pub const DriverOptions = struct {
     max_read_chunk: usize = 8192,
     max_write_chunk: usize = 8192,
     max_output_queue_bytes: usize = 64 * 1024,
+    max_concurrent_streams: u32 = 100,
+    max_concurrent_handlers: usize = 8,
+    max_pending_responses: usize = 64,
+    max_connection_memory_bytes: usize = 4 * 1024 * 1024,
+    response_stream_chunk_bytes: usize = 16 * 1024,
 };
 
 /// Accepts prior-knowledge HTTP/2 (h2c) connections on a loopback listener
@@ -314,39 +319,119 @@ fn reserve(stats: *server.Stats, limit: usize) bool {
     return false;
 }
 
-const HandlerTimer = struct {
+const SignalPipe = struct {
+    read_fd: posix.fd_t,
+    write_fd: posix.fd_t,
+
+    fn init() !SignalPipe {
+        if (comptime builtin.os.tag == .linux) {
+            var fds: [2]posix.fd_t = undefined;
+            const rc = std.os.linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true });
+            switch (posix.errno(rc)) {
+                .SUCCESS => return .{ .read_fd = fds[0], .write_fd = fds[1] },
+                else => return error.Unexpected,
+            }
+        }
+        return error.Unsupported;
+    }
+
+    fn notify(self: *const SignalPipe) void {
+        const b = [1]u8{1};
+        _ = std.os.linux.write(self.write_fd, &b, 1);
+    }
+
+    fn drain(self: *const SignalPipe) void {
+        var buf: [64]u8 = undefined;
+        while (true) {
+            const rc = std.os.linux.read(self.read_fd, &buf, buf.len);
+            switch (posix.errno(rc)) {
+                .SUCCESS => if (rc == 0) break,
+                .INTR => continue,
+                else => break,
+            }
+        }
+    }
+
+    fn deinit(self: *SignalPipe) void {
+        _ = std.os.linux.close(self.read_fd);
+        _ = std.os.linux.close(self.write_fd);
+    }
+};
+
+const CompletedDispatch = struct {
+    stream_id: dunga.engine.StreamId,
+    outcome: bridge.DispatchOutcome,
+};
+
+const CompletionQueue = struct {
+    mutex: Io.Mutex = .init,
+    items: std.ArrayList(CompletedDispatch) = .empty,
+    pipe: SignalPipe,
+
+    fn init() !CompletionQueue {
+        return .{ .pipe = try SignalPipe.init() };
+    }
+
+    fn push(self: *CompletionQueue, io: Io, allocator: std.mem.Allocator, item: CompletedDispatch) void {
+        self.mutex.lockUncancelable(io);
+        self.items.append(allocator, item) catch {
+            // If we cannot enqueue due to OOM, release owned response immediately
+            // and push a failed sentinel if possible (or drop; caller sees in_flight).
+            var dropped = item;
+            switch (dropped.outcome) {
+                .response => |*r| r.deinit(),
+                .failed => {},
+            }
+        };
+        self.mutex.unlock(io);
+        self.pipe.notify();
+    }
+
+    fn drainInto(self: *CompletionQueue, io: Io, dst: *std.ArrayList(CompletedDispatch), allocator: std.mem.Allocator) void {
+        self.pipe.drain();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.items.items.len == 0) return;
+        for (self.items.items) |item| {
+            dst.append(allocator, item) catch {
+                var dropped = item;
+                switch (dropped.outcome) {
+                    .response => |*r| r.deinit(),
+                    .failed => {},
+                }
+            };
+        }
+        self.items.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *CompletionQueue, allocator: std.mem.Allocator) void {
+        for (self.items.items) |*item| {
+            switch (item.outcome) {
+                .response => |*r| r.deinit(),
+                .failed => {},
+            }
+        }
+        self.items.deinit(allocator);
+        self.pipe.deinit();
+    }
+};
+
+fn recordHandlerStats(
     io: Io,
     stats: *server.Stats,
     budget: ?Io.Clock.Duration,
-    started: Io.Clock.Timestamp = undefined,
-
-    fn begin(context: *anyopaque) void {
-        const self: *HandlerTimer = @ptrCast(@alignCast(context));
-        self.started = Io.Clock.Timestamp.now(self.io, .awake);
-        _ = self.stats.handlers_active.fetchAdd(1, .acq_rel);
+    started: Io.Clock.Timestamp,
+) void {
+    const elapsed = started.untilNow(io).raw.nanoseconds;
+    const ns: u64 = if (elapsed < 0) 0 else @intCast(@min(elapsed, std.math.maxInt(u64)));
+    _ = stats.handler_nanoseconds_total.fetchAdd(ns, .monotonic);
+    _ = stats.handler_nanoseconds_max.fetchMax(ns, .monotonic);
+    if (budget) |b| {
+        if (elapsed > b.raw.nanoseconds) _ = stats.handlers_over_budget.fetchAdd(1, .monotonic);
     }
-
-    fn end(context: *anyopaque) void {
-        const self: *HandlerTimer = @ptrCast(@alignCast(context));
-        const elapsed = self.started.untilNow(self.io).raw.nanoseconds;
-        const ns: u64 = if (elapsed < 0) 0 else @intCast(@min(elapsed, std.math.maxInt(u64)));
-        _ = self.stats.handler_nanoseconds_total.fetchAdd(ns, .monotonic);
-        _ = self.stats.handler_nanoseconds_max.fetchMax(ns, .monotonic);
-        if (self.budget) |budget| {
-            if (elapsed > budget.raw.nanoseconds) _ = self.stats.handlers_over_budget.fetchAdd(1, .monotonic);
-        }
-        _ = self.stats.handlers_completed.fetchAdd(1, .monotonic);
-        _ = self.stats.handlers_active.fetchSub(1, .acq_rel);
-    }
-
-    fn hooks(self: *HandlerTimer) zoda.transport.HandlerHooks {
-        return .{
-            .context = self,
-            .begin = begin,
-            .end = end,
-        };
-    }
-};
+    _ = stats.handlers_completed.fetchAdd(1, .monotonic);
+    _ = stats.handlers_active.fetchSub(1, .acq_rel);
+}
 
 const MonotonicClock = struct {
     io: Io,
@@ -397,6 +482,7 @@ fn serveConnection(
     const fd = connection.stream.socket.handle;
     var mono = MonotonicClock.init(io);
     const header_timeout_ns = durationToNs(config.header_timeout);
+    const body_timeout_ns = durationToNs(config.body_read_timeout);
     const idle_timeout_ns = durationToNs(config.keep_alive_idle_timeout);
     const write_timeout_ns = durationToNs(config.write_timeout);
 
@@ -404,6 +490,7 @@ fn serveConnection(
         .role = .server,
         .clock = mono.clock(),
         .limits = .{
+            .max_concurrent_streams = options.max_concurrent_streams,
             .max_header_list_bytes = @intCast(@max(@as(usize, 1), @min(config.request_limits.header_bytes, std.math.maxInt(u32)))),
             .max_output_queue_bytes = options.max_output_queue_bytes,
             .handshake_timeout_ns = header_timeout_ns,
@@ -412,10 +499,64 @@ fn serveConnection(
     });
     defer engine.deinit();
 
-    var handler_timer: HandlerTimer = .{
-        .io = io,
-        .stats = stats,
-        .budget = config.handler_budget,
+    var session = bridge.Session.init(allocator, .{
+        .request_limits = config.request_limits,
+        .body_limit_rules = config.body_limit_rules,
+        .on_body_too_large = config.on_body_too_large,
+        .body_stream = config.body_stream,
+        .max_concurrent_streams = options.max_concurrent_streams,
+        .max_pending_responses = options.max_pending_responses,
+        .max_connection_memory_bytes = options.max_connection_memory_bytes,
+        .response_stream_chunk_bytes = options.response_stream_chunk_bytes,
+    });
+    defer session.deinit();
+
+    var completions = try CompletionQueue.init();
+    defer completions.deinit(allocator);
+
+    var handlers: Io.Group = .init;
+    // Wait for all in-flight worker tasks before tearing down CompletionQueue
+    // or Session so worker tasks never touch freed state and late results are
+    // released exactly once by `completions.deinit`.
+    defer handlers.cancel(io);
+
+    var drained_completions: std.ArrayList(CompletedDispatch) = .empty;
+    defer {
+        for (drained_completions.items) |*item| {
+            switch (item.outcome) {
+                .response => |*r| r.deinit(),
+                .failed => {},
+            }
+        }
+        drained_completions.deinit(allocator);
+    }
+
+    const DispatchJob = struct {
+        allocator: std.mem.Allocator,
+        io: Io,
+        app: *const AppType,
+        stats: *server.Stats,
+        budget: ?Io.Clock.Duration,
+        completions: *CompletionQueue,
+        prepared: bridge.PreparedDispatch,
+
+        fn run(job: *@This()) Io.Cancelable!void {
+            defer job.allocator.destroy(job);
+            const stream_id = job.prepared.stream_id;
+            const started = Io.Clock.Timestamp.now(job.io, .awake);
+            _ = job.stats.handlers_active.fetchAdd(1, .acq_rel);
+            const outcome: bridge.DispatchOutcome = blk: {
+                defer recordHandlerStats(job.io, job.stats, job.budget, started);
+                defer job.prepared.deinit();
+                var req = job.prepared.requestView();
+                const res = job.app.dispatch(&req);
+                break :blk if (res) |r| .{ .response = r } else |_| .failed;
+            };
+            job.completions.push(job.io, job.allocator, .{
+                .stream_id = stream_id,
+                .outcome = outcome,
+            });
+        }
     };
 
     var in_buf: [8192]u8 = undefined;
@@ -429,6 +570,7 @@ fn serveConnection(
     var peer_eof = false;
     var goaway_sent = false;
     var closing = false;
+    var in_flight_handlers: usize = 0;
     var last_peer_stream_id: dunga.engine.StreamId = 0;
     var requests_handled: usize = 0;
     var header_deadline_ns: ?dunga.engine.Instant = null;
@@ -437,6 +579,19 @@ fn serveConnection(
     while (true) {
         try io.checkCancel();
         var made_progress = false;
+
+        // 0. Drain completed handler results back onto the connection owner.
+        if (in_flight_handlers > 0) {
+            completions.drainInto(io, &drained_completions, allocator);
+            if (drained_completions.items.len > 0) {
+                for (drained_completions.items) |item| {
+                    in_flight_handlers -= 1;
+                    session.completeDispatch(item.stream_id, item.outcome);
+                }
+                drained_completions.clearRetainingCapacity();
+                made_progress = true;
+            }
+        }
 
         // 1. Initiate graceful GOAWAY on server shutdown.
         if (connection.draining.load(.acquire) and !goaway_sent and !closing) {
@@ -454,7 +609,9 @@ fn serveConnection(
                     };
                     if (engine.state() == .draining) {
                         goaway_sent = true;
-                        closing = true;
+                        if (session.activeStreamCount() == 0 and in_flight_handlers == 0) {
+                            closing = true;
+                        }
                         made_progress = true;
                     }
                 },
@@ -464,19 +621,42 @@ fn serveConnection(
                 },
             }
         }
+        if (goaway_sent and !closing and session.activeStreamCount() == 0 and in_flight_handlers == 0) {
+            closing = true;
+        }
 
-        // 2. Pull pending engine output into out_buf and flush non-blocking.
+        // 2. Pump pending receive credits, cancellations, and resumable responses.
+        if (!closing and engine.state() != .closed and engine.state() != .canceled) {
+            const pump = session.pumpOutput(&engine);
+            if (pump.made_progress) made_progress = true;
+            if (pump.completed_streams > 0) {
+                requests_handled += pump.completed_streams;
+                if (config.max_requests_per_connection > 0 and requests_handled >= config.max_requests_per_connection and !goaway_sent) {
+                    _ = engine.send(.{ .goaway = .{
+                        .last_stream_id = last_peer_stream_id,
+                        .error_code = 0,
+                    } }) catch {};
+                    goaway_sent = true;
+                    if (session.activeStreamCount() == 0 and in_flight_handlers == 0) {
+                        closing = true;
+                    }
+                }
+            }
+        }
+
+        // 3. Pull pending engine output into out_buf and flush non-blocking.
         if (fillOutBuf(&engine, &out_buf, &out_start, &out_end, options.max_write_chunk)) {
             made_progress = true;
         }
 
         var write_blocked = false;
-        if (out_start < out_end) {
-            if (write_deadline_ns == null) {
-                if (write_timeout_ns) |dur| {
-                    write_deadline_ns = dunga.engine.addDuration(mono.now(), dur);
-                }
+        const has_output_to_send = out_start < out_end or engine.hasPendingOutput() or session.hasPendingOutputWork();
+        if (has_output_to_send and write_deadline_ns == null) {
+            if (write_timeout_ns) |dur| {
+                write_deadline_ns = dunga.engine.addDuration(mono.now(), dur);
             }
+        }
+        if (out_start < out_end) {
             const to_write = @min(options.max_write_chunk, out_end - out_start);
             switch (tryWriteNonBlocking(fd, out_buf[out_start..][0..to_write])) {
                 .written => |n| {
@@ -487,8 +667,10 @@ fn serveConnection(
                     }
                     made_progress = true;
                     _ = fillOutBuf(&engine, &out_buf, &out_start, &out_end, options.max_write_chunk);
-                    if (out_start == out_end and !engine.hasPendingOutput()) {
+                    if (out_start == out_end and !engine.hasPendingOutput() and !session.hasPendingOutputWork()) {
                         write_deadline_ns = null;
+                    } else if (write_timeout_ns) |dur| {
+                        write_deadline_ns = dunga.engine.addDuration(mono.now(), dur);
                     }
                 },
                 .would_block => {
@@ -496,17 +678,17 @@ fn serveConnection(
                 },
                 .closed => return,
             }
-        } else if (!engine.hasPendingOutput()) {
+        } else if (!engine.hasPendingOutput() and !session.hasPendingOutputWork()) {
             write_deadline_ns = null;
         }
 
-        // 3. If closing or engine reached terminal state, finish flushing output then exit.
+        // 4. If closing or engine reached terminal state, finish flushing output then exit.
         if (closing or engine.state() == .closed or engine.state() == .canceled) {
             if (out_start == out_end and !engine.hasPendingOutput()) return;
             if (made_progress) continue;
         }
 
-        // 4. Feed any retained unconsumed input suffix into the engine.
+        // 5. Feed any retained unconsumed input suffix into the engine.
         if (!closing and engine.state() != .closed and engine.state() != .canceled and in_start < in_end) {
             const res = engine.receive(in_buf[in_start..in_end]) catch {
                 // Dunga queues GOAWAY on connection-level protocol errors and marks
@@ -521,85 +703,90 @@ fn serveConnection(
                     in_end = 0;
                 }
                 made_progress = true;
+                if (session.reconcileClosedStreams(&engine)) {
+                    made_progress = true;
+                }
             }
         }
 
-        // 5. Drain queued engine events; handle borrowed HEADERS immediately.
+        // 6. Drain queued engine events into Session (copying borrowed slices immediately).
         while (engine.pollEvent()) |event| {
             made_progress = true;
             switch (event) {
                 .ready, .peer_settings_applied => {},
                 .headers => |h| {
                     header_deadline_ns = null;
-                    if (h.stream_id > last_peer_stream_id) {
+                    if (!h.is_trailers and h.stream_id > last_peer_stream_id) {
                         last_peer_stream_id = h.stream_id;
                     }
-                    bridge.handleWithOptions(allocator, app, &engine, h, .{
-                        .limits = config.request_limits,
-                        .handler_hooks = handler_timer.hooks(),
-                    }) catch |err| {
-                        // On error, abort the stream or close the connection without
-                        // ever replaying application work.
-                        const error_code: u62 = switch (err) {
-                            error.UnsupportedRequest,
-                            error.InvalidMessage,
-                            error.UnsupportedMethod,
-                            error.MissingHost,
-                            error.TooManyHeaders,
-                            error.HeaderBytesExceeded,
-                            => 0x1, // PROTOCOL_ERROR
-                            else => 0x2, // INTERNAL_ERROR
-                        };
-                        const fatal_output = switch (err) {
-                            error.PartialResponse,
-                            error.WouldBlock,
-                            error.BufferTooSmall,
-                            error.Closed,
-                            error.Canceled,
-                            => true,
-                            else => false,
-                        };
-                        _ = engine.send(.{ .cancel_stream = .{
-                            .stream_id = h.stream_id,
-                            .error_code = error_code,
-                        } }) catch {
-                            closing = true;
-                            break;
-                        };
-                        if (fatal_output) {
-                            closing = true;
-                            break;
-                        }
-                        continue;
-                    };
-                    requests_handled += 1;
-                    if (config.max_requests_per_connection > 0 and requests_handled >= config.max_requests_per_connection) {
-                        _ = engine.send(.{ .goaway = .{
-                            .last_stream_id = last_peer_stream_id,
-                            .error_code = 0,
-                        } }) catch {};
-                        goaway_sent = true;
-                        closing = true;
-                        break;
-                    }
+                    const body_deadline = if (body_timeout_ns) |dur|
+                        dunga.engine.addDuration(mono.now(), dur)
+                    else
+                        null;
+                    session.onEvent(&engine, event, body_deadline);
                 },
-                .data => |d| {
-                    // M3 scope: requests ending in HEADERS only. Reject unexpected DATA.
-                    _ = engine.send(.{
-                        .cancel_stream = .{
-                            .stream_id = d.stream_id,
-                            .error_code = 0x1, // PROTOCOL_ERROR
-                        },
-                    }) catch {
-                        closing = true;
-                        break;
-                    };
+                .data, .stream_reset => {
+                    session.onEvent(&engine, event, null);
                 },
-                .stream_reset => {},
                 .goaway => {},
                 .timeout, .closed => {
                     closing = true;
                 },
+            }
+        }
+        if (session.reconcileClosedStreams(&engine)) {
+            made_progress = true;
+        }
+
+        // 7. Dispatch ready requests within the bounded concurrent handler budget.
+        if (!closing and engine.state() != .closed and engine.state() != .canceled) {
+            if (options.max_concurrent_handlers == 0) {
+                // Inline mode when concurrency budget is explicitly 0.
+                while (session.takeReadyDispatch()) |prepared_val| {
+                    var prepared = prepared_val;
+                    const stream_id = prepared.stream_id;
+                    const started = Io.Clock.Timestamp.now(io, .awake);
+                    _ = stats.handlers_active.fetchAdd(1, .acq_rel);
+                    const outcome: bridge.DispatchOutcome = blk: {
+                        defer recordHandlerStats(io, stats, config.handler_budget, started);
+                        defer prepared.deinit();
+                        var req = prepared.requestView();
+                        const res = app.dispatch(&req);
+                        break :blk if (res) |r| .{ .response = r } else |_| .failed;
+                    };
+                    session.completeDispatch(stream_id, outcome);
+                    made_progress = true;
+                }
+            } else {
+                while (in_flight_handlers < options.max_concurrent_handlers) {
+                    const prepared = session.takeReadyDispatch() orelse break;
+                    const stream_id = prepared.stream_id;
+                    const job = allocator.create(DispatchJob) catch {
+                        var dropped = prepared;
+                        dropped.deinit();
+                        session.completeDispatch(stream_id, .failed);
+                        made_progress = true;
+                        continue;
+                    };
+                    job.* = .{
+                        .allocator = allocator,
+                        .io = io,
+                        .app = app,
+                        .stats = stats,
+                        .budget = config.handler_budget,
+                        .completions = &completions,
+                        .prepared = prepared,
+                    };
+                    handlers.concurrent(io, DispatchJob.run, .{job}) catch {
+                        job.prepared.deinit();
+                        allocator.destroy(job);
+                        session.completeDispatch(stream_id, .failed);
+                        made_progress = true;
+                        continue;
+                    };
+                    in_flight_handlers += 1;
+                    made_progress = true;
+                }
             }
         }
 
@@ -618,21 +805,28 @@ fn serveConnection(
             header_deadline_ns = null;
         }
 
-        // 6. On peer EOF with no unconsumed input or pending events, drain output and exit.
+        // 8. On peer EOF with no unconsumed input or pending events:
+        //    abort incomplete request bodies, let in-flight handlers & responses drain.
         if (peer_eof and in_start == in_end and engine.pendingEventCount() == 0) {
-            closing = true;
-            if (out_start == out_end and !engine.hasPendingOutput()) return;
+            session.abortIncompleteBodies();
+            if (in_flight_handlers == 0 and !session.hasPendingOutputWork() and !session.hasReadyDispatch()) {
+                closing = true;
+                if (out_start == out_end and !engine.hasPendingOutput()) return;
+            }
         }
 
         // Keep pumping while progress is being made (e.g. draining unconsumed suffix or output).
         if (made_progress) continue;
 
-        // 7. Evaluate deadlines before blocking in poll().
+        // 9. Evaluate deadlines before blocking in poll().
         const now = mono.now();
         if (write_deadline_ns) |wd| {
             if (now >= wd) return;
         }
         if (!closing) {
+            if (session.expireBodyDeadlines(now)) {
+                continue;
+            }
             if (header_deadline_ns) |hd| {
                 if (now >= hd) {
                     _ = engine.send(.{ .goaway = .{
@@ -652,7 +846,7 @@ fn serveConnection(
             }
         }
 
-        // 8. Progress stopped: wait for the relevant socket/shutdown/deadline event.
+        // 10. Progress stopped: wait for the relevant socket/handler/shutdown/deadline event.
         if (in_start > 0 and in_end == in_buf.len) {
             const len = in_end - in_start;
             std.mem.copyForwards(u8, in_buf[0..len], in_buf[in_start..in_end]);
@@ -663,11 +857,13 @@ fn serveConnection(
         const want_write = write_blocked or out_start < out_end or engine.hasPendingOutput();
         const input_stalled_on_output = (in_start < in_end) and engine.hasPendingOutput();
         const want_read = !closing and !peer_eof and !input_stalled_on_output and (in_end < in_buf.len);
-        if (!want_read and !want_write) return;
+        const want_handler_wake = in_flight_handlers > 0;
+        if (!want_read and !want_write and !want_handler_wake) return;
 
         var earliest: ?dunga.engine.Instant = write_deadline_ns;
         if (!closing) {
             earliest = dunga.engine.earliestDeadline(earliest, header_deadline_ns);
+            earliest = dunga.engine.earliestDeadline(earliest, session.earliestBodyDeadline());
             earliest = dunga.engine.earliestDeadline(earliest, engine.nextDeadline());
         }
         const timeout_ms: i32 = computePollTimeoutMs(now, earliest);
@@ -676,11 +872,18 @@ fn serveConnection(
         if (want_read) events |= posix.POLL.IN;
         if (want_write) events |= posix.POLL.OUT;
 
-        var fds = [_]posix.pollfd{
-            .{ .fd = fd, .events = events, .revents = 0 },
-            .{ .fd = wake_fd, .events = if (!goaway_sent and !closing) posix.POLL.IN else 0, .revents = 0 },
-        };
-        const nfds: usize = if (!goaway_sent and !closing) 2 else 1;
+        var fds: [3]posix.pollfd = undefined;
+        var nfds: usize = 0;
+        fds[nfds] = .{ .fd = fd, .events = events, .revents = 0 };
+        nfds += 1;
+        if (want_handler_wake) {
+            fds[nfds] = .{ .fd = completions.pipe.read_fd, .events = posix.POLL.IN, .revents = 0 };
+            nfds += 1;
+        }
+        if (!goaway_sent and !closing) {
+            fds[nfds] = .{ .fd = wake_fd, .events = posix.POLL.IN, .revents = 0 };
+            nfds += 1;
+        }
         const ready = pollSockets(fds[0..nfds], timeout_ms) catch |err| switch (err) {
             error.Interrupted => continue,
             else => return,
@@ -704,7 +907,7 @@ fn serveConnection(
                 .would_block => {},
                 .closed => return,
             }
-        } else if ((sock_revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0 and !want_read) {
+        } else if ((sock_revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0 and !want_read and !want_handler_wake) {
             return;
         }
     }
@@ -1360,7 +1563,7 @@ test "abrupt disconnect and graceful shutdown send GOAWAY and leave zero leaks" 
     try testing.expectEqual(@as(usize, 1), stats.handlers_completed.load(.acquire));
 }
 
-test "output error aborts stream or closes connection without replaying handler" {
+test "tiny output queue resumes response byte-for-byte with single dispatch" {
     const CountingApp = struct {
         allocator: std.mem.Allocator,
         dispatches: *std.atomic.Value(usize),
@@ -1413,14 +1616,13 @@ test "output error aborts stream or closes connection without replaying handler"
     defer client.deinit();
     try client.handshake(64);
 
-    // Request triggers dispatch once; output error must abort stream or close without replaying.
-    const req_result = client.request(testing.allocator, "GET", "/big", 64);
-    try testing.expect(std.meta.isError(req_result));
-
-    var waited: usize = 0;
-    while (stats.active.load(.acquire) != 0 and waited < 200) : (waited += 1) {
-        try Io.sleep(io, .fromMilliseconds(2), .awake);
-    }
+    // Tiny 64-byte output queue forces multiple WouldBlock/resume cycles on a 200-byte body;
+    // M4 resumable output must complete byte-for-byte with exactly one dispatch.
+    const resp = try client.request(testing.allocator, "GET", "/big", 64);
+    defer testing.allocator.free(resp.body);
+    try testing.expectEqual(@as(u16, 200), resp.status);
+    const expected: [200]u8 = @splat('x');
+    try testing.expectEqualStrings(&expected, resp.body);
 
     _ = server_future.cancel(io) catch {};
     try testing.expectEqual(@as(usize, 1), dispatches.load(.acquire));
@@ -1504,6 +1706,181 @@ test "write timeout closes connection when peer stops reading" {
     while (stats.active.load(.acquire) != 0 and waited < 500) : (waited += 1) {
         try Io.sleep(io, .fromMilliseconds(2), .awake);
     }
+    try testing.expectEqual(@as(usize, 0), stats.active.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), stats.handlers_active.load(.acquire));
+}
+
+
+test "M4 live TCP: multiplexed interleaved DATA, mid-body reset, slow reader, and bounded concurrent handlers" {
+    const MuxApp = struct {
+        allocator: std.mem.Allocator,
+        dispatches: *std.atomic.Value(usize),
+
+        pub fn dispatch(self: *const @This(), req: *zoda.router.Request) !zoda.response.Response {
+            const seq = self.dispatches.fetchAdd(1, .acq_rel) + 1;
+            var res = zoda.response.Response.init(self.allocator);
+            errdefer res.deinit();
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.allocator);
+            try out.print(self.allocator, "{s}:{d}:", .{ @tagName(req.method), seq });
+            for (0..16) |_| try out.appendSlice(self.allocator, req.body);
+            try res.text(200, out.items);
+            return res;
+        }
+    };
+    const Runner = struct {
+        fn run(
+            allocator: std.mem.Allocator,
+            io: Io,
+            listener: *net.Server,
+            app: *const MuxApp,
+            config: server.Config,
+            options: DriverOptions,
+        ) !void {
+            return serveWithOptions(MuxApp, allocator, io, listener, app, config, options);
+        }
+    };
+
+    const io = testing.io;
+    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    var dispatches: std.atomic.Value(usize) = .init(0);
+    const app: MuxApp = .{ .allocator = testing.allocator, .dispatches = &dispatches };
+    var stats: server.Stats = .{};
+    var server_future = try io.concurrent(Runner.run, .{
+        testing.allocator,
+        io,
+        &listener,
+        &app,
+        server.Config{
+            .stats = &stats,
+            .shutdown_grace_period = .{ .raw = .fromMilliseconds(200), .clock = .awake },
+        },
+        DriverOptions{
+            .max_read_chunk = 32,
+            .max_write_chunk = 32,
+            .max_output_queue_bytes = 128,
+            .max_concurrent_handlers = 2,
+        },
+    });
+    defer _ = server_future.cancel(io) catch {};
+
+    var client = try H2Client.init(testing.allocator, io, &listener.socket.address);
+    defer client.deinit();
+    try client.handshake(32);
+
+    // Open 3 overlapping streams: s1 (POST), s3 (PUT), s5 (POST -> reset mid-body).
+    const s1 = try client.engine.openStream();
+    const s3 = try client.engine.openStream();
+    const s5 = try client.engine.openStream();
+
+    _ = try client.engine.send(.{ .send_headers = .{ .stream_id = s1, .end_stream = false, .fields = &.{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/work" },
+        .{ .name = ":authority", .value = "127.0.0.1" },
+    } } });
+    _ = try client.engine.send(.{ .send_headers = .{ .stream_id = s3, .end_stream = false, .fields = &.{
+        .{ .name = ":method", .value = "PUT" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/work" },
+        .{ .name = ":authority", .value = "127.0.0.1" },
+    } } });
+    _ = try client.engine.send(.{ .send_headers = .{ .stream_id = s5, .end_stream = false, .fields = &.{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/work" },
+        .{ .name = ":authority", .value = "127.0.0.1" },
+    } } });
+
+    // Interleave DATA frames over live TCP.
+    _ = try client.engine.send(.{ .send_data = .{ .stream_id = s1, .data = "ONE-", .end_stream = false } });
+    _ = try client.engine.send(.{ .send_data = .{ .stream_id = s5, .data = "DROP-", .end_stream = false } });
+    _ = try client.engine.send(.{ .send_data = .{ .stream_id = s3, .data = "TWO-", .end_stream = false } });
+    try client.flushOutput(32);
+
+    // Cancel s5 mid-body and complete s1 and s3 interleaved.
+    _ = try client.engine.send(.{ .cancel_stream = .{ .stream_id = s5, .error_code = 0x8 } });
+    _ = try client.engine.send(.{ .send_data = .{ .stream_id = s3, .data = "END3", .end_stream = true } });
+    _ = try client.engine.send(.{ .send_data = .{ .stream_id = s1, .data = "END1", .end_stream = true } });
+    try client.flushOutput(32);
+
+    // Slow reader: read 16 bytes at a time until both s1 and s3 finish.
+    var s1_status: u16 = 0;
+    var s3_status: u16 = 0;
+    var s1_headers: usize = 0;
+    var s3_headers: usize = 0;
+    var s1_ended = false;
+    var s3_ended = false;
+    var s1_body: std.ArrayList(u8) = .empty;
+    defer s1_body.deinit(testing.allocator);
+    var s3_body: std.ArrayList(u8) = .empty;
+    defer s3_body.deinit(testing.allocator);
+
+    var buf: [16]u8 = undefined;
+    var guard: usize = 0;
+    while ((!s1_ended or !s3_ended) and guard < 2000) : (guard += 1) {
+        if (client.engine.hasPendingOutput()) try client.flushOutput(16);
+        var pfd = [_]posix.pollfd{.{ .fd = client.stream.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
+        const r = try pollSockets(&pfd, 500);
+        try testing.expect(r > 0);
+        const n = switch (tryReadNonBlocking(client.stream.socket.handle, &buf)) {
+            .bytes => |bytes| bytes,
+            else => return error.UnexpectedClose,
+        };
+        var off: usize = 0;
+        while (off < n) {
+            const res = try client.engine.receive(buf[off..n]);
+            off += res.consumed;
+            while (client.engine.pollEvent()) |ev| {
+                switch (ev) {
+                    .headers => |h| {
+                        const v = try dunga.http.message.validateResponseFields(h.fields);
+                        if (h.stream_id == s1) {
+                            s1_status = v.status;
+                            s1_headers += 1;
+                            if (h.end_stream) s1_ended = true;
+                        } else if (h.stream_id == s3) {
+                            s3_status = v.status;
+                            s3_headers += 1;
+                            if (h.end_stream) s3_ended = true;
+                        }
+                    },
+                    .data => |d| {
+                        if (d.stream_id == s1) {
+                            try s1_body.appendSlice(testing.allocator, d.bytes);
+                            if (d.end_stream) s1_ended = true;
+                        } else if (d.stream_id == s3) {
+                            try s3_body.appendSlice(testing.allocator, d.bytes);
+                            if (d.end_stream) s3_ended = true;
+                        }
+                        if (d.flow_bytes > 0) {
+                            const sid: dunga.engine.StreamId = if (d.end_stream) 0 else d.stream_id;
+                            _ = client.engine.send(.{ .consume_data = .{ .stream_id = sid, .bytes = d.flow_bytes } }) catch {};
+                        }
+                    },
+                    else => {},
+                }
+            }
+            if (res.consumed == 0) break;
+        }
+    }
+
+    try testing.expect(s1_ended and s3_ended);
+    try testing.expectEqual(@as(u16, 200), s1_status);
+    try testing.expectEqual(@as(u16, 200), s3_status);
+    try testing.expectEqual(@as(usize, 1), s1_headers);
+    try testing.expectEqual(@as(usize, 1), s3_headers);
+    try testing.expect(std.mem.startsWith(u8, s1_body.items, "post:"));
+    try testing.expect(std.mem.endsWith(u8, s1_body.items, "ONE-END1"));
+    try testing.expect(std.mem.startsWith(u8, s3_body.items, "put:"));
+    try testing.expect(std.mem.endsWith(u8, s3_body.items, "TWO-END3"));
+    // Non-idempotent handler ran exactly once per accepted stream, zero times for reset s5!
+    try testing.expectEqual(@as(usize, 2), dispatches.load(.acquire));
+
+    _ = server_future.cancel(io) catch {};
     try testing.expectEqual(@as(usize, 0), stats.active.load(.acquire));
     try testing.expectEqual(@as(usize, 0), stats.handlers_active.load(.acquire));
 }

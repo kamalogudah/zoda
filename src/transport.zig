@@ -684,7 +684,7 @@ const allowed_trailers = [_][]const u8{
     "x-checksum-crc32",
 };
 
-fn trailerAllowed(name: []const u8) bool {
+pub fn trailerAllowed(name: []const u8) bool {
     for (allowed_trailers) |allowed| if (std.ascii.eqlIgnoreCase(name, allowed)) return true;
     return false;
 }
