@@ -50,6 +50,9 @@ pub const SessionConfig = struct {
     max_connection_memory_bytes: usize = 4 * 1024 * 1024,
     /// Pull buffer size per streamed response (`response.BodyStream`).
     response_stream_chunk_bytes: usize = 16 * 1024,
+    /// Optional runtime stats for tracking active/peak/total HTTP/2 streams
+    /// separately from connection counts.
+    stats: ?*zoda.server.Stats = null,
 };
 
 /// Owned, self-contained request package safe to move to a worker task.
@@ -172,6 +175,11 @@ pub const Session = struct {
     /// closing response stream sources, and freeing all request/response storage
     /// exactly once.
     pub fn deinit(self: *Session) void {
+        if (self.config.stats) |stats| {
+            if (self.streams.items.len > 0) {
+                _ = stats.streams_active.fetchSub(self.streams.items.len, .acq_rel);
+            }
+        }
         for (self.streams.items) |*stream| {
             self.releaseStreamStorage(stream);
         }
@@ -661,6 +669,7 @@ pub const Session = struct {
             return;
         };
         arena_owned = false;
+        self.recordStreamOpened();
         self.addMemory(est_head_bytes);
     }
 
@@ -925,6 +934,7 @@ pub const Session = struct {
             self.queueCancel(stream_id, 0x2);
             return;
         };
+        self.recordStreamOpened();
         self.pending_response_count += 1;
         self.addMemory(resp_bytes);
     }
@@ -1001,6 +1011,9 @@ pub const Session = struct {
 
     fn removeStreamAt(self: *Session, idx: usize) void {
         var s = self.streams.orderedRemove(idx);
+        if (self.config.stats) |stats| {
+            _ = stats.streams_active.fetchSub(1, .acq_rel);
+        }
         if (s.pending_consume_bytes > 0) {
             self.conn_pending_consume_bytes += s.pending_consume_bytes;
             s.pending_consume_bytes = 0;
@@ -1009,6 +1022,14 @@ pub const Session = struct {
             self.pending_response_count -= 1;
         }
         self.releaseStreamStorage(&s);
+    }
+
+    fn recordStreamOpened(self: *const Session) void {
+        if (self.config.stats) |stats| {
+            const prev = stats.streams_active.fetchAdd(1, .acq_rel);
+            _ = stats.streams_peak.fetchMax(prev + 1, .monotonic);
+            _ = stats.streams_total.fetchAdd(1, .monotonic);
+        }
     }
 
     fn releaseStreamStorage(self: *Session, s: *StreamState) void {
@@ -1360,26 +1381,29 @@ fn buildResponseFields(
     res: *const zoda.response.Response,
     no_body: bool,
 ) ![]const Field {
+    _ = no_body;
     var fields: std.ArrayList(Field) = .empty;
     try fields.append(arena, .{
         .name = ":status",
         .value = try std.fmt.allocPrint(arena, "{d}", .{res.status_code}),
     });
     var has_type = false;
+    const bodyless_status = res.status_code == 204 or res.status_code == 205 or res.status_code == 304;
     for (res.headers[0..res.header_count]) |h| {
         const name = try std.ascii.allocLowerString(arena, h.name);
+        // Omit protocol-specific connection and framing fields per RFC 9113 §8.2.2
+        // and Zoda's transport-owned framing contract (matching src/transport.zig).
         if (message.isConnectionSpecificHeader(name) or eql(u8, name, "content-length") or eql(u8, name, "te")) {
-            return error.UnsupportedResponse;
+            continue;
         }
         if (eql(u8, name, "content-type")) {
-            if (no_body and (res.status_code == 204 or res.status_code == 205 or res.status_code == 304)) continue;
+            if (bodyless_status) continue;
             has_type = true;
         }
-        try fields.append(arena, .{ .name = name, .value = h.value });
+        try fields.append(arena, .{ .name = name, .value = std.mem.trim(u8, h.value, " \t") });
     }
-    const bodyless_status = res.status_code == 204 or res.status_code == 205 or res.status_code == 304;
     if (!bodyless_status and !has_type and res.content_type.len != 0) {
-        try fields.append(arena, .{ .name = "content-type", .value = res.content_type });
+        try fields.append(arena, .{ .name = "content-type", .value = std.mem.trim(u8, res.content_type, " \t") });
     }
     _ = try message.validateResponseFields(fields.items);
     return fields.items;
@@ -2312,4 +2336,5 @@ test "M4: streamed response (BodyStream) with blocked writes, late-result cancel
 test {
     _ = driver;
     _ = tls_server;
+    _ = @import("dunga_parity_test.zig");
 }

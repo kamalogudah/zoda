@@ -81,6 +81,10 @@ pub const Stats = struct {
     peak: std.atomic.Value(usize) = .init(0),
     admitted: std.atomic.Value(usize) = .init(0),
     rejected: std.atomic.Value(usize) = .init(0),
+    /// Active multiplexed streams (HTTP/2). Always 0 for HTTP/1.x connections.
+    streams_active: std.atomic.Value(usize) = .init(0),
+    streams_peak: std.atomic.Value(usize) = .init(0),
+    streams_total: std.atomic.Value(usize) = .init(0),
     /// Handlers currently executing (a stalled handler stays counted).
     handlers_active: std.atomic.Value(usize) = .init(0),
     handlers_completed: std.atomic.Value(usize) = .init(0),

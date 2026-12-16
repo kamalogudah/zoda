@@ -366,12 +366,82 @@ three explicitly.
 
 HTTP/2, native TLS, automatic 405/`Allow`, HEAD-to-GET
 fallback, named captures, a route DSL, runtime template loading, directory
-listing, and index-file lookup are unsupported. HTTP/2 and TLS can terminate
-at a reverse proxy that forwards HTTP/1.1. Response bodies can be streamed with
-`Response.streamBody` ([ADR-0003](adr_0003_response_streaming.md)); `static.zig`
-does not use it and there is no `Range` support. HTTP/2 requires a new transport decision and integration
-tests. These gates and other conditional follow-ups are in
+listing, and index-file lookup are unsupported in the default build. HTTP/2 and
+TLS can terminate at a reverse proxy that forwards HTTP/1.1, or use the
+experimental opt-in `zoda_dunga` module (see below). Response bodies can be
+streamed with `Response.streamBody` ([ADR-0003](adr_0003_response_streaming.md));
+`static.zig` does not use it and there is no `Range` support. Changing the
+default transport requires a later release decision ([Dunga integration plan](dunga_implementation_plan.md)).
+These gates and other conditional follow-ups are in
 [the roadmap](zoda_plan.md#6-verification-and-remaining-decisions).
+
+## Experimental HTTP/2 (Dunga) parity and intentional protocol differences
+
+The optional `zoda_dunga` module (built with `-Ddunga-path=<path>`) provides
+opt-in TLS/ALPN (`zoda_dunga.serve`, supporting negotiated `h2` and explicit
+`http/1.1` fallback) and a loopback-only prior-knowledge h2c driver
+(`zoda_dunga.driver.serve`). The default `zoda.server.serve` HTTP/1.x listener
+and default builds remain unchanged and have no Dunga or TLS dependencies.
+
+Applications running on `zoda_dunga` preserve Zoda framework parity across
+HTTP/1.1 and HTTP/2 for decoded paths, duplicate query parameters, host
+authorization, default headers, middleware order, sessions, repeated
+`Set-Cookie` headers, authentication (`BearerToken`, CSRF, `route_table`),
+redirects, error/status handlers, 404 handling, multipart uploads, `BodySink`
+streaming uploads, `Response.streamBody` streamed responses, `HEAD`, `204`,
+`205`, `304`, and resource cleanup (verified in `src/dunga_parity_test.zig`).
+
+Intentional protocol differences between HTTP/1.1 and HTTP/2:
+
+- **Wire framing and connection-specific fields**: HTTP/2 omits protocol-specific
+  framing and connection headers (`content-length`, `transfer-encoding`,
+  `connection`, `keep-alive`, `proxy-connection`, `te`, `upgrade`) from
+  responses per RFC 9113 §8.2.2, even if set by a handler, and emits all field
+  names in lowercase with leading/trailing OWS trimmed. HTTP/1.1 emits
+  `Content-Length` or `Transfer-Encoding: chunked` and `Connection` framing.
+  Semantic headers (including repeated `Set-Cookie` fields in order) are
+  preserved identically across both protocols.
+- **Authority and `Host` validation**: HTTP/2 maps `:authority` (or `host`,
+  rejecting conflicting `:authority` + `host` with `PROTOCOL_ERROR` before
+  dispatch) into a single `host` header seen by `host_authorization`. Requests
+  missing both `:authority` and `host` are rejected fail-closed with `400`
+  before dispatch. Neither transport reads `Forwarded` or `X-Forwarded-Host`,
+  and neither silently bypasses `host_authorization` or body limit policies.
+- **1xx informational responses**: Zoda's `App.dispatch` returns one final
+  `Response`. HTTP/2 rejects `status_code < 200` (converting it to a `500`
+  stream response) because RFC 9113 §8.1 forbids `END_STREAM` on informational
+  1xx responses.
+- **Stream vs connection isolation on errors and rejections**: In HTTP/1.1,
+  unhandled dispatch errors, over-limit bodies, and body-read timeouts close
+  the connection (and bare transport rejections carry the HTTP reason phrase as
+  a plain-text body). In HTTP/2, these are isolated to the affected stream
+  (sending a `413`/`400`/`500` stream response or `RST_STREAM`, with an empty
+  body for bare transport rejections unless `on_body_too_large` or
+  `error_handler` renders a body) so healthy sibling streams on the same
+  connection continue undisturbed.
+- **No h2c Upgrade and no `CONNECT`**: HTTP/1.1 `Upgrade: h2c` is excluded;
+  HTTP/2 `CONNECT` requests are rejected with `PROTOCOL_ERROR`.
+- **Deadline mapping (`server.Config`)**:
+  - `header_timeout`: connection scope (TLS handshake fallback, HTTP/2 preface
+    handshake, and partial `HEADERS`/`CONTINUATION` frames).
+  - `body_read_timeout`: stream scope on HTTP/2 (expires only the stalled stream
+    with `RST_STREAM(CANCEL)`, leaving sibling streams intact) vs connection
+    scope on HTTP/1.1.
+  - `keep_alive_idle_timeout`: connection scope on both protocols; on HTTP/2 it
+    arms only when the connection has zero active streams, zero in-flight
+    handlers, and no pending partial headers or writes, and closes idle
+    connections with `GOAWAY(NO_ERROR)`.
+  - `write_timeout`: connection scope (stalled outbound socket/TLS flush).
+  - `shutdown_grace_period`: server/connection scope; on HTTP/2, shutdown sends
+    `GOAWAY(NO_ERROR)` and drains active streams up to the grace period before
+    closing remaining sockets.
+- **Runtime stats (`server.Stats`)**: `active`, `peak`, `admitted`, and
+  `rejected` count TCP connections across both transports. `streams_active`,
+  `streams_peak`, and `streams_total` count multiplexed HTTP/2 streams
+  separately from connections (always `0` on HTTP/1.x). Handler execution and
+  `handler_budget` counters (`handlers_active`, `handlers_completed`,
+  `handlers_over_budget`, `handler_nanoseconds_total`,
+  `handler_nanoseconds_max`) are reported identically on both protocols.
 
 ## Reproducible measurements and decisions
 

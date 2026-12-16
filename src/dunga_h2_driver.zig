@@ -576,7 +576,9 @@ pub fn serveH2Stream(
             .max_header_list_bytes = @intCast(@max(@as(usize, 1), @min(config.request_limits.header_bytes, std.math.maxInt(u32)))),
             .max_output_queue_bytes = options.max_output_queue_bytes,
             .handshake_timeout_ns = header_timeout_ns,
-            .idle_timeout_ns = idle_timeout_ns,
+            // Idle timeout is enforced at connection scope in this driver only
+            // when no streams or handlers are active (matching HTTP/1.x keep-alive).
+            .idle_timeout_ns = null,
         },
     });
     defer engine.deinit();
@@ -590,6 +592,7 @@ pub fn serveH2Stream(
         .max_pending_responses = options.max_pending_responses,
         .max_connection_memory_bytes = options.max_connection_memory_bytes,
         .response_stream_chunk_bytes = options.response_stream_chunk_bytes,
+        .stats = stats,
     });
     defer session.deinit();
 
@@ -657,6 +660,7 @@ pub fn serveH2Stream(
     var requests_handled: usize = 0;
     var header_deadline_ns: ?dunga.engine.Instant = null;
     var write_deadline_ns: ?dunga.engine.Instant = null;
+    var idle_deadline_ns: ?dunga.engine.Instant = null;
 
     while (true) {
         try io.checkCancel();
@@ -903,6 +907,26 @@ pub fn serveH2Stream(
             header_deadline_ns = null;
         }
 
+        // Track connection-scoped keep-alive idle deadline ONLY when the
+        // connection is ready and has no active streams, in-flight handlers,
+        // partial headers, or pending writes. Any progress resets it.
+        const is_connection_idle = !closing and
+            engine.state() == .ready and
+            session.activeStreamCount() == 0 and
+            in_flight_handlers == 0 and
+            header_deadline_ns == null and
+            write_deadline_ns == null;
+        if (is_connection_idle) {
+            if (made_progress or idle_deadline_ns == null) {
+                idle_deadline_ns = if (idle_timeout_ns) |dur|
+                    dunga.engine.addDuration(mono.now(), dur)
+                else
+                    null;
+            }
+        } else {
+            idle_deadline_ns = null;
+        }
+
         // 8. On peer EOF with no unconsumed input or pending events:
         //    abort incomplete request bodies, let in-flight handlers & responses drain.
         if (peer_eof and in_start == in_end and engine.pendingEventCount() == 0) {
@@ -927,6 +951,17 @@ pub fn serveH2Stream(
             }
             if (header_deadline_ns) |hd| {
                 if (now >= hd) {
+                    _ = engine.send(.{ .goaway = .{
+                        .last_stream_id = last_peer_stream_id,
+                        .error_code = 0,
+                    } }) catch {};
+                    goaway_sent = true;
+                    closing = true;
+                    continue;
+                }
+            }
+            if (idle_deadline_ns) |id| {
+                if (now >= id) {
                     _ = engine.send(.{ .goaway = .{
                         .last_stream_id = last_peer_stream_id,
                         .error_code = 0,
@@ -985,6 +1020,7 @@ pub fn serveH2Stream(
         var earliest: ?dunga.engine.Instant = write_deadline_ns;
         if (!closing) {
             earliest = dunga.engine.earliestDeadline(earliest, header_deadline_ns);
+            earliest = dunga.engine.earliestDeadline(earliest, idle_deadline_ns);
             earliest = dunga.engine.earliestDeadline(earliest, session.earliestBodyDeadline());
             earliest = dunga.engine.earliestDeadline(earliest, engine.nextDeadline());
         }
