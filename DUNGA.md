@@ -67,6 +67,63 @@ zig build run-dunga-tls -Ddunga-path=../dunga
 zig build test-dunga-tls-smoke -Ddunga-path=../dunga -Ddunga-verify-pin=true --summary all
 ```
 
+## Opt-in HTTP/3 and QUIC over UDP (`zoda_dunga.serveHttp3`)
+
+HTTP/3 readiness is evaluated and published **separately from HTTP/2**.
+
+### Roadmap review and QUIC backend selection
+
+Per Dunga's roadmap at pinned revision `4b14cc8` (`roadmap.md` §§6–8), Dunga
+provides both a native Sans-I/O QUIC v1 stack (`src/quic/` + `src/tls/quic.zig`
+over AWS-LC `SSL_QUIC_METHOD` via `ztls` v0.3.0) and a Sans-I/O HTTP/3 + QPACK
+engine (`src/http3/`, `src/qpack/`). Zoda's opt-in UDP driver uses Dunga's
+native QUIC v1 + AWS-LC `SSL_QUIC_METHOD` + `dunga.http3.Engine` directly,
+reusing the existing lazy `ztls` dependency without requiring `libngtcp2` or
+OpenSSL system libraries.
+
+### UDP entry point and policy boundaries
+
+The separate opt-in UDP driver lives in
+[`src/dunga_h3_driver.zig`](src/dunga_h3_driver.zig) and reuses Zoda's owned
+request, dispatch, and response policies (`dunga_http.H3Session = SessionFor(dunga.http3.Engine)`):
+
+```zig
+var endpoint = try zoda_dunga.UdpEndpoint.bind(.{ .ip4 = .loopback(8443) });
+defer endpoint.deinit();
+
+try zoda_dunga.serveHttp3(App, allocator, io, &endpoint, &app, .{
+    .server = config,
+    .quic = .{
+        .certificate = .{ .files = .{
+            .cert_path = "server.pem",
+            .key_path = "server-key.pem",
+        } },
+        .enable_early_data = false, // 0-RTT disabled initially
+        .advertise_alt_svc = false, // Alt-Svc disabled initially
+    },
+});
+```
+
+- **Strict opt-in & initial exclusions**: Early data (0-RTT) and `Alt-Svc`
+  advertisement are explicitly disabled initially (`error.EarlyDataUnsupported`
+  and `error.AltSvcUnsupported` at startup if enabled).
+- **Strict TLS 1.3 + ALPN `h3`**: Non-`h3` ALPN offers and handshake timeouts
+  close the connection with zero requests dispatched.
+- **No automatic replay**: Requests with uncertain side effects are never
+  automatically replayed across packet loss, reordering, or stream errors.
+- **TCP independence**: `zoda.server.serve` (HTTP/1.x) and `zoda_dunga.serve`
+  (TLS HTTP/2) remain completely independent and available when UDP is
+  unavailable (`UdpEndpoint.bind` returns `error.UdpBindFailed`).
+- **Separate readiness**: HTTP/3 over QUIC/UDP is experimental opt-in only and
+  has an independent readiness gate from HTTP/2.
+
+Run the HTTP/3 example and independent `curl --http3-only` smoke test:
+
+```sh
+zig build run-dunga-h3 -Ddunga-path=../dunga
+zig build test-dunga-h3-smoke -Ddunga-path=../dunga -Ddunga-verify-pin=true --summary all
+```
+
 ## Live loopback prior-knowledge (h2c) example and driver
 
 The live TCP driver lives in [`src/dunga_h2_driver.zig`](src/dunga_h2_driver.zig)

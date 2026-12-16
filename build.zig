@@ -208,6 +208,40 @@ pub fn build(b: *std.Build) void {
         canary_cmd.has_side_effects = true;
         if (verify_pin_step) |vs| canary_cmd.step.dependOn(vs);
         dunga_canary_step.dependOn(&canary_cmd.step);
+
+        const dunga_h3_exe = b.addExecutable(.{
+            .name = "dunga-h3",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/dunga_h3.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "zoda", .module = mod },
+                    .{ .name = "zoda_dunga", .module = bridge },
+                },
+            }),
+        });
+        const dunga_h3_run = b.addRunArtifact(dunga_h3_exe);
+        dunga_h3_run.addPassthruArgs();
+        const run_dunga_h3_step = b.step(
+            "run-dunga-h3",
+            "Run the opt-in HTTP/3 over QUIC/UDP example on 127.0.0.1:8443",
+        );
+        run_dunga_h3_step.dependOn(&dunga_h3_run.step);
+
+        const dunga_h3_smoke_step = b.step(
+            "test-dunga-h3-smoke",
+            "Run independent curl --http3-only smoke tests against the dunga-h3 UDP server",
+        );
+        const h3_smoke_cmd = b.addSystemCommand(&.{ "bash", "scripts/smoke_dunga_h3.sh" });
+        h3_smoke_cmd.setCwd(b.path("."));
+        h3_smoke_cmd.addArtifactArg(dunga_h3_exe);
+        h3_smoke_cmd.addArg(b.pathJoin(&.{ path, "src/tls/testdata/ca.pem" }));
+        h3_smoke_cmd.addArg(b.pathJoin(&.{ path, "src/tls/testdata/server.pem" }));
+        h3_smoke_cmd.addArg(b.pathJoin(&.{ path, "src/tls/testdata/server-key.pem" }));
+        h3_smoke_cmd.has_side_effects = true;
+        if (verify_pin_step) |vs| h3_smoke_cmd.step.dependOn(vs);
+        dunga_h3_smoke_step.dependOn(&h3_smoke_cmd.step);
     }
 
     // Here we define an executable. An executable needs to have a root module

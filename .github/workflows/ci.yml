@@ -198,20 +198,28 @@ jobs:
           zig build test-dunga -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all
           zig build test-dunga-smoke -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all
           zig build test-dunga-tls-smoke -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all
+          h3_smoke_status="Skipped (runner curl lacks HTTP3 feature)"
+          if curl -V | grep -Eq 'Features:.*\bHTTP3\b'; then
+            zig build test-dunga-h3-smoke -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all
+            h3_smoke_status="Passed (\`zig build test-dunga-h3-smoke -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all\`)"
+          else
+            echo "::notice::Skipping independent curl HTTP/3 smoke test: runner curl does not advertise HTTP3 support. In-process QUIC/HTTP/3 tests ran in test-dunga."
+          fi
           curl_ver="$(curl -V | head -n 1)"
           nghttp_ver="$(nghttp --version)"
           {
-            echo "### Dunga HTTP/2 integration: passed"
+            echo "### Dunga HTTP/2 & opt-in HTTP/3 integration: passed"
             echo ""
             echo "| Item | Value |"
             echo "| --- | --- |"
             echo "| Zoda revision | \`${{ steps.pin.outputs.zoda_sha }}\` |"
             echo "| Dunga revision | \`${{ steps.pin.outputs.revision }}\` |"
             echo "| Zig version | \`${{ env.ZIG_VERSION }}\` |"
-            echo "| TLS backend | \`ztls v0.3.0 (AWS-LC libssl)\` |"
+            echo "| TLS/QUIC backend | \`ztls v0.3.0 (AWS-LC libssl / SSL_QUIC_METHOD) + native dunga.quic\` |"
             echo "| curl | \`$curl_ver\` |"
             echo "| nghttp | \`$nghttp_ver\` |"
-            echo "| Integration tests | \`zig build test-dunga -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all\` |"
+            echo "| Integration tests (H2 + H3/QUIC) | \`zig build test-dunga -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all\` |"
             echo "| Independent h2c smoke test | \`zig build test-dunga-smoke -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all\` |"
             echo "| Independent TLS/ALPN smoke test | \`zig build test-dunga-tls-smoke -Ddunga-path=.dunga-src -Ddunga-verify-pin=true --summary all\` |"
+            echo "| Independent HTTP/3 smoke test (separate readiness) | $h3_smoke_status |"
           } >> "$GITHUB_STEP_SUMMARY"

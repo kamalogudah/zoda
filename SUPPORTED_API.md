@@ -443,6 +443,31 @@ Intentional protocol differences between HTTP/1.1 and HTTP/2:
   `handlers_over_budget`, `handler_nanoseconds_total`,
   `handler_nanoseconds_max`) are reported identically on both protocols.
 
+### Experimental HTTP/3 over QUIC/UDP (published separately from HTTP/2)
+
+HTTP/3 readiness is tracked and published **independently from HTTP/2**. The
+optional `zoda_dunga` module exposes a separate opt-in UDP driver
+(`zoda_dunga.UdpEndpoint`, `zoda_dunga.serveHttp3`, `zoda_dunga.QuicConfig`,
+`zoda_dunga.H3Stats`) backed by Dunga's native QUIC v1 stack (`dunga.quic` +
+AWS-LC `SSL_QUIC_METHOD` via `ztls` v0.3.0) and `dunga.http3.Engine` + QPACK.
+
+- **Framework parity**: Reuses Zoda's owned request, dispatch, and response
+  policies (`H3Session`), preserving parity for decoded paths, duplicate
+  queries, host authorization, default headers, middleware order, sessions,
+  repeated `Set-Cookie`, authentication (`BearerToken`), redirects, status/error
+  handlers, 404, multipart uploads, `BodySink`, `BodyLimitRule`,
+  `Response.streamBody`, `HEAD`, `204`, `205`, and `304` (verified in
+  `src/dunga_h3_test.zig` and `scripts/smoke_dunga_h3.sh`).
+- **Policy boundaries**: Early data (0-RTT) and `Alt-Svc` advertisement are
+  disabled initially and rejected at startup if enabled. TLS 1.3 with ALPN `h3`
+  is required. Requests with uncertain side effects are never automatically
+  replayed under packet loss, reordering, or reset.
+- **UDP unavailability**: When UDP is unavailable (`error.UdpBindFailed`),
+  Zoda's TCP HTTP/1.x (`zoda.server.serve`) and TCP HTTP/2 (`zoda_dunga.serve`)
+  listeners remain unaffected.
+- **Status**: Experimental opt-in only; changing the default transport or
+  enabling `Alt-Svc` / 0-RTT requires a separate release decision.
+
 ## Reproducible measurements and decisions
 
 The local load run on 2026-09-25 used Zig 0.16.0 ReleaseSafe, Ubuntu

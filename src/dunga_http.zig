@@ -15,7 +15,15 @@ const zoda = @import("zoda");
 pub const dunga = @import("dunga");
 pub const driver = @import("dunga_h2_driver.zig");
 pub const tls_server = @import("dunga_tls_server.zig");
+pub const h3_driver = @import("dunga_h3_driver.zig");
 pub const serve = tls_server.serve;
+pub const serveHttp3 = h3_driver.serve;
+pub const UdpEndpoint = h3_driver.UdpEndpoint;
+pub const QuicConfig = h3_driver.QuicConfig;
+pub const H3CertificateSource = h3_driver.H3CertificateSource;
+pub const H3ServeConfig = h3_driver.H3ServeConfig;
+pub const H3Stats = h3_driver.H3Stats;
+pub const H3StartupError = h3_driver.H3StartupError;
 pub const ServeConfig = tls_server.ServeConfig;
 pub const TlsConfig = tls_server.TlsConfig;
 pub const CertificateSource = tls_server.CertificateSource;
@@ -148,1091 +156,1213 @@ pub const PumpResult = struct {
 };
 
 /// Per-connection multiplexed HTTP/2 bridge session.
+pub const Session = SessionFor(dunga.http2.Engine);
+
+/// Per-connection multiplexed HTTP/3 bridge session reusing Zoda's owned
+/// request, dispatch, and response policies.
+pub const H3Session = SessionFor(dunga.http3.Engine);
+
+/// Generic per-connection multiplexed bridge session parameterized over a Dunga
+/// Sans-I/O protocol engine (`dunga.http2.Engine` or `dunga.http3.Engine`).
 ///
 /// Single-owner (the connection driver). All borrowed engine slices from
 /// `HeadersEvent` and `DataEvent` are copied before `onEvent` returns.
-pub const Session = struct {
-    allocator: std.mem.Allocator,
-    config: SessionConfig,
-    streams: std.ArrayList(StreamState) = .empty,
-    pending_cancels: std.ArrayList(PendingCancel) = .empty,
-    conn_pending_consume_bytes: u64 = 0,
-    rr_cursor: usize = 0,
-    memory_used: usize = 0,
-    peak_memory_bytes: usize = 0,
-    pending_response_count: usize = 0,
-    pending_responses_peak: usize = 0,
-    total_dispatched: usize = 0,
-    total_completed: usize = 0,
-    total_reset: usize = 0,
-    resets_sent: usize = 0,
-    memory_limit_rejections: usize = 0,
+pub fn SessionFor(comptime EngineType: type) type {
+    return struct {
+        const Self = @This();
+        const is_http3 = EngineType == dunga.http3.Engine;
 
-    pub fn init(allocator: std.mem.Allocator, config: SessionConfig) Session {
-        return .{
-            .allocator = allocator,
-            .config = config,
-        };
-    }
-
-    /// Cancels and releases all active streams, aborting unfinished sinks,
-    /// closing response stream sources, and freeing all request/response storage
-    /// exactly once.
-    pub fn deinit(self: *Session) void {
-        if (self.config.stats) |stats| {
-            if (self.streams.items.len > 0) {
-                _ = stats.streams_active.fetchSub(self.streams.items.len, .acq_rel);
-            }
+        fn mapCancelCode(h2_code: u62) u62 {
+            if (!is_http3) return h2_code;
+            return switch (h2_code) {
+                0x0 => @backingInt(dunga.http3.errors.Code.h3_no_error),
+                0x1 => @backingInt(dunga.http3.errors.Code.h3_message_error),
+                0x2 => @backingInt(dunga.http3.errors.Code.h3_internal_error),
+                0x7 => @backingInt(dunga.http3.errors.Code.h3_request_rejected),
+                0x8 => @backingInt(dunga.http3.errors.Code.h3_request_cancelled),
+                0xb => @backingInt(dunga.http3.errors.Code.h3_excessive_load),
+                else => h2_code,
+            };
         }
-        for (self.streams.items) |*stream| {
-            self.releaseStreamStorage(stream);
-        }
-        self.streams.deinit(self.allocator);
-        self.pending_cancels.deinit(self.allocator);
-        self.pending_response_count = 0;
-        self.memory_used = 0;
-    }
+        allocator: std.mem.Allocator,
+        config: SessionConfig,
+        streams: std.ArrayList(StreamState) = .empty,
+        pending_cancels: std.ArrayList(PendingCancel) = .empty,
+        conn_pending_consume_bytes: u64 = 0,
+        rr_cursor: usize = 0,
+        memory_used: usize = 0,
+        peak_memory_bytes: usize = 0,
+        pending_response_count: usize = 0,
+        pending_responses_peak: usize = 0,
+        total_dispatched: usize = 0,
+        total_completed: usize = 0,
+        total_reset: usize = 0,
+        resets_sent: usize = 0,
+        memory_limit_rejections: usize = 0,
 
-    pub fn activeStreamCount(self: *const Session) usize {
-        return self.streams.items.len;
-    }
-
-    pub fn hasReadyDispatch(self: *const Session) bool {
-        for (self.streams.items) |*s| {
-            if (s.phase == .ready_to_dispatch) return true;
-        }
-        return false;
-    }
-
-    pub fn hasPendingOutputWork(self: *const Session) bool {
-        if (self.conn_pending_consume_bytes > 0 or self.pending_cancels.items.len > 0) return true;
-        for (self.streams.items) |*s| {
-            if (s.pending_consume_bytes > 0) return true;
-            if (s.phase == .sending_response or s.phase == .rejected_sending) return true;
-        }
-        return false;
-    }
-
-    pub fn earliestBodyDeadline(self: *const Session) ?dunga.engine.Instant {
-        var earliest: ?dunga.engine.Instant = null;
-        for (self.streams.items) |*s| {
-            if (s.phase == .receiving_body) {
-                earliest = dunga.engine.earliestDeadline(earliest, s.body_deadline_ns);
-            }
-        }
-        return earliest;
-    }
-
-    /// Expires any stream whose body-read deadline has passed, aborting its
-    /// sink, releasing storage, and queuing `RST_STREAM(CANCEL)` without
-    /// disturbing healthy sibling streams.
-    pub fn expireBodyDeadlines(self: *Session, now_ns: dunga.engine.Instant) bool {
-        var expired_any = false;
-        var i: usize = 0;
-        while (i < self.streams.items.len) {
-            const s = &self.streams.items[i];
-            if (s.phase == .receiving_body) {
-                if (s.body_deadline_ns) |deadline| {
-                    if (now_ns >= deadline) {
-                        const id = s.id;
-                        self.cancelAndRemoveAt(i, 0x8); // CANCEL
-                        _ = id;
-                        expired_any = true;
-                        continue;
-                    }
-                }
-            }
-            i += 1;
-        }
-        return expired_any;
-    }
-
-    /// Aborts any streams still in `receiving_body` when the peer closes its
-    /// write half (EOF) before sending END_STREAM. Leaves streams that are
-    /// already dispatching or sending responses intact.
-    pub fn abortIncompleteBodies(self: *Session) void {
-        var i: usize = 0;
-        while (i < self.streams.items.len) {
-            if (self.streams.items[i].phase == .receiving_body) {
-                self.removeStreamOnResetAt(i);
-                continue;
-            }
-            i += 1;
-        }
-    }
-
-    /// Reconciles active streams against Dunga's stream registry to detect
-    /// peer-initiated `RST_STREAM` frames immediately after `engine.receive`.
-    pub fn reconcileClosedStreams(self: *Session, engine: *Engine) bool {
-        const registry = if (engine.conn.stream_registry) |*r| r else return false;
-        var removed_any = false;
-        var i: usize = 0;
-        while (i < self.streams.items.len) {
-            const id: u31 = @intCast(self.streams.items[i].id);
-            const still_open = if (registry.getStream(id)) |_| true else |_| false;
-            if (!still_open) {
-                self.removeStreamOnResetAt(i);
-                removed_any = true;
-                continue;
-            }
-            i += 1;
-        }
-        return removed_any;
-    }
-
-    /// Processes a single borrowed engine event. Copies all needed bytes before
-    /// returning so the caller may safely invoke the engine again.
-    pub fn onEvent(
-        self: *Session,
-        engine: *Engine,
-        event: dunga.engine.Event,
-        body_deadline_ns: ?dunga.engine.Instant,
-    ) void {
-        switch (event) {
-            .headers => |h| {
-                if (h.is_trailers) {
-                    self.onTrailers(h);
-                } else {
-                    self.onRequestHeaders(h, body_deadline_ns);
-                }
-            },
-            .data => |d| self.onData(d),
-            .stream_reset => |r| self.onStreamReset(r.stream_id),
-            .ready, .peer_settings_applied, .goaway, .timeout, .closed => {},
-        }
-        // Best-effort reconcile if engine closed any stream during event handling.
-        _ = engine;
-    }
-
-    /// Pops the next stream in `ready_to_dispatch` state and transfers
-    /// ownership of its `RequestArena` into a `PreparedDispatch`.
-    /// Transitions the stream to `.dispatching` so it can never be dispatched twice.
-    pub fn takeReadyDispatch(self: *Session) ?PreparedDispatch {
-        for (self.streams.items) |*s| {
-            if (s.phase != .ready_to_dispatch) continue;
-            const arena = s.arena orelse continue;
-            s.arena = null;
-            s.phase = .dispatching;
-            self.total_dispatched += 1;
+        pub fn init(allocator: std.mem.Allocator, config: SessionConfig) Self {
             return .{
-                .stream_id = s.id,
-                .method = s.method,
-                .is_head = s.is_head,
-                .arena = arena,
-                .body_streamed = s.body_streamed,
-                .body_sink = s.body_sink_ctx,
-                .allocator = self.allocator,
+                .allocator = allocator,
+                .config = config,
             };
         }
-        return null;
-    }
 
-    /// Attaches the owned dispatch result for `stream_id` to the connection's
-    /// resumable output table. If the stream was reset/cancelled while the
-    /// handler was running, the late response is ignored and released exactly once.
-    pub fn completeDispatch(self: *Session, stream_id: StreamId, outcome: DispatchOutcome) void {
-        const idx = self.findIndex(stream_id) orelse {
-            // Stream was cancelled/reset while worker ran: release late result once.
-            switch (outcome) {
-                .response => |res| {
-                    var owned = res;
-                    owned.deinit();
-                },
-                .failed => {},
-            }
-            return;
-        };
-        const s = &self.streams.items[idx];
-        if (s.phase != .dispatching) {
-            switch (outcome) {
-                .response => |res| {
-                    var owned = res;
-                    owned.deinit();
-                },
-                .failed => {},
-            }
-            return;
-        }
-        // Request arena was already destroyed by the worker/caller when dispatch finished.
-        self.releaseRequestMemory(s);
-
-        switch (outcome) {
-            .response => |res| {
-                var owned = res;
-                if (owned.status_code < 200 or owned.status_code > 599) {
-                    owned.deinit();
-                    self.attachBareErrorOrCancel(idx, 500, .sending_response);
-                    return;
+        /// Cancels and releases all active streams, aborting unfinished sinks,
+        /// closing response stream sources, and freeing all request/response storage
+        /// exactly once.
+        pub fn deinit(self: *Self) void {
+            if (self.config.stats) |stats| {
+                if (self.streams.items.len > 0) {
+                    _ = stats.streams_active.fetchSub(self.streams.items.len, .acq_rel);
                 }
-                self.attachResponseOrCancel(idx, owned, .sending_response);
-            },
-            .failed => {
-                self.attachBareErrorOrCancel(idx, 500, .sending_response);
-            },
-        }
-    }
-
-    /// Convenience synchronous dispatcher for single-threaded / in-memory drivers:
-    /// dispatches all ready streams inline once each.
-    pub fn dispatchReadyInline(self: *Session, app: anytype) usize {
-        var count: usize = 0;
-        while (self.takeReadyDispatch()) |prepared_val| {
-            var prepared = prepared_val;
-            var req = prepared.requestView();
-            const outcome: DispatchOutcome = blk: {
-                const res = if (self.config.handler_hooks) |hooks| inner: {
-                    hooks.begin(hooks.context);
-                    defer hooks.end(hooks.context);
-                    break :inner app.dispatch(&req);
-                } else app.dispatch(&req);
-                break :blk if (res) |r| .{ .response = r } else |_| .failed;
-            };
-            const sid = prepared.stream_id;
-            prepared.deinit();
-            self.completeDispatch(sid, outcome);
-            count += 1;
-        }
-        return count;
-    }
-
-    /// Advances receive-credit WINDOW_UPDATEs, pending stream cancellations,
-    /// and resumable response output across all streams in fair round-robin order.
-    ///
-    /// Tracks connection send window and per-stream send window separately so
-    /// one stalled stream cannot starve sibling streams with available credit.
-    pub fn pumpOutput(self: *Session, engine: *Engine) PumpResult {
-        var result: PumpResult = .{};
-        if (engine.state() == .closed or engine.state() == .canceled) return result;
-
-        // 1. Return receive flow-control credit (connection-level first, then per-stream).
-        if (self.flushConsumeCredits(engine)) {
-            result.made_progress = true;
-        }
-
-        // 2. Flush any deferred RST_STREAM cancellations.
-        if (self.flushPendingCancels(engine)) {
-            result.made_progress = true;
-        }
-
-        // 3. Fair round-robin across streams with pending responses.
-        const n = self.streams.items.len;
-        if (n == 0) return result;
-        if (self.rr_cursor >= n) self.rr_cursor = 0;
-
-        var visited: usize = 0;
-        var idx = self.rr_cursor;
-        while (visited < self.streams.items.len and self.streams.items.len > 0) {
-            if (idx >= self.streams.items.len) idx = 0;
-            const s = &self.streams.items[idx];
-            if (s.phase != .sending_response and s.phase != .rejected_sending) {
-                idx = (idx + 1) % self.streams.items.len;
-                visited += 1;
-                continue;
             }
+            for (self.streams.items) |*stream| {
+                self.releaseStreamStorage(stream);
+            }
+            self.streams.deinit(self.allocator);
+            self.pending_cancels.deinit(self.allocator);
+            self.pending_response_count = 0;
+            self.memory_used = 0;
+        }
 
-            switch (self.pumpStreamResponse(engine, idx)) {
-                .completed => {
-                    result.made_progress = true;
-                    result.completed_streams += 1;
-                    // Stream at `idx` was removed; keep `idx` at next element.
-                    if (self.streams.items.len > 0) {
-                        self.rr_cursor = idx % self.streams.items.len;
-                    } else {
-                        self.rr_cursor = 0;
+        pub fn activeStreamCount(self: *const Self) usize {
+            return self.streams.items.len;
+        }
+
+        pub fn hasReadyDispatch(self: *const Self) bool {
+            for (self.streams.items) |*s| {
+                if (s.phase == .ready_to_dispatch) return true;
+            }
+            return false;
+        }
+
+        pub fn hasPendingOutputWork(self: *const Self) bool {
+            if (self.conn_pending_consume_bytes > 0 or self.pending_cancels.items.len > 0) return true;
+            for (self.streams.items) |*s| {
+                if (s.pending_consume_bytes > 0) return true;
+                if (s.phase == .sending_response or s.phase == .rejected_sending) return true;
+            }
+            return false;
+        }
+
+        pub fn earliestBodyDeadline(self: *const Self) ?dunga.engine.Instant {
+            var earliest: ?dunga.engine.Instant = null;
+            for (self.streams.items) |*s| {
+                if (s.phase == .receiving_body) {
+                    earliest = dunga.engine.earliestDeadline(earliest, s.body_deadline_ns);
+                }
+            }
+            return earliest;
+        }
+
+        /// Expires any stream whose body-read deadline has passed, aborting its
+        /// sink, releasing storage, and queuing `RST_STREAM(CANCEL)` without
+        /// disturbing healthy sibling streams.
+        pub fn expireBodyDeadlines(self: *Self, now_ns: dunga.engine.Instant) bool {
+            var expired_any = false;
+            var i: usize = 0;
+            while (i < self.streams.items.len) {
+                const s = &self.streams.items[i];
+                if (s.phase == .receiving_body) {
+                    if (s.body_deadline_ns) |deadline| {
+                        if (now_ns >= deadline) {
+                            const id = s.id;
+                            self.cancelAndRemoveAt(i, 0x8); // CANCEL
+                            _ = id;
+                            expired_any = true;
+                            continue;
+                        }
                     }
-                    // Do not increment `visited` since list shrank, or cap safely.
+                }
+                i += 1;
+            }
+            return expired_any;
+        }
+
+        /// Aborts any streams still in `receiving_body` when the peer closes its
+        /// write half (EOF) before sending END_STREAM. Leaves streams that are
+        /// already dispatching or sending responses intact.
+        pub fn abortIncompleteBodies(self: *Self) void {
+            var i: usize = 0;
+            while (i < self.streams.items.len) {
+                if (self.streams.items[i].phase == .receiving_body) {
+                    self.removeStreamOnResetAt(i);
                     continue;
+                }
+                i += 1;
+            }
+        }
+
+        /// Reconciles active streams against Dunga's stream registry to detect
+        /// peer-initiated `RST_STREAM` frames immediately after `engine.receive`.
+        pub fn reconcileClosedStreams(self: *Self, engine: *EngineType) bool {
+            if (comptime is_http3) return false;
+            const registry = if (engine.conn.stream_registry) |*r| r else return false;
+            var removed_any = false;
+            var i: usize = 0;
+            while (i < self.streams.items.len) {
+                const id: u31 = @intCast(self.streams.items[i].id);
+                const still_open = if (registry.getStream(id)) |_| true else |_| false;
+                if (!still_open) {
+                    self.removeStreamOnResetAt(i);
+                    removed_any = true;
+                    continue;
+                }
+                i += 1;
+            }
+            return removed_any;
+        }
+
+        /// Processes a single borrowed engine event. Copies all needed bytes before
+        /// returning so the caller may safely invoke the engine again.
+        pub fn onEvent(
+            self: *Self,
+            engine: *EngineType,
+            event: dunga.engine.Event,
+            body_deadline_ns: ?dunga.engine.Instant,
+        ) void {
+            switch (event) {
+                .headers => |h| {
+                    if (h.is_trailers) {
+                        self.onTrailers(h);
+                    } else {
+                        self.onRequestHeaders(h, body_deadline_ns);
+                    }
                 },
-                .progressed => {
-                    result.made_progress = true;
-                    // Advance cursor past this stream so sibling streams get fair turns.
-                    idx = (idx + 1) % self.streams.items.len;
-                    self.rr_cursor = idx;
-                    visited += 1;
+                .data => |d| self.onData(d),
+                .stream_reset => |r| self.onStreamReset(r.stream_id),
+                .ready, .peer_settings_applied, .goaway, .timeout, .closed => {},
+            }
+            // Best-effort reconcile if engine closed any stream during event handling.
+            _ = engine;
+        }
+
+        /// Pops the next stream in `ready_to_dispatch` state and transfers
+        /// ownership of its `RequestArena` into a `PreparedDispatch`.
+        /// Transitions the stream to `.dispatching` so it can never be dispatched twice.
+        pub fn takeReadyDispatch(self: *Self) ?PreparedDispatch {
+            for (self.streams.items) |*s| {
+                if (s.phase != .ready_to_dispatch) continue;
+                const arena = s.arena orelse continue;
+                s.arena = null;
+                s.phase = .dispatching;
+                self.total_dispatched += 1;
+                return .{
+                    .stream_id = s.id,
+                    .method = s.method,
+                    .is_head = s.is_head,
+                    .arena = arena,
+                    .body_streamed = s.body_streamed,
+                    .body_sink = s.body_sink_ctx,
+                    .allocator = self.allocator,
+                };
+            }
+            return null;
+        }
+
+        /// Attaches the owned dispatch result for `stream_id` to the connection's
+        /// resumable output table. If the stream was reset/cancelled while the
+        /// handler was running, the late response is ignored and released exactly once.
+        pub fn completeDispatch(self: *Self, stream_id: StreamId, outcome: DispatchOutcome) void {
+            const idx = self.findIndex(stream_id) orelse {
+                // Stream was cancelled/reset while worker ran: release late result once.
+                switch (outcome) {
+                    .response => |res| {
+                        var owned = res;
+                        owned.deinit();
+                    },
+                    .failed => {},
+                }
+                return;
+            };
+            const s = &self.streams.items[idx];
+            if (s.phase != .dispatching) {
+                switch (outcome) {
+                    .response => |res| {
+                        var owned = res;
+                        owned.deinit();
+                    },
+                    .failed => {},
+                }
+                return;
+            }
+            // Request arena was already destroyed by the worker/caller when dispatch finished.
+            self.releaseRequestMemory(s);
+
+            switch (outcome) {
+                .response => |res| {
+                    var owned = res;
+                    if (owned.status_code < 200 or owned.status_code > 599) {
+                        owned.deinit();
+                        self.attachBareErrorOrCancel(idx, 500, .sending_response);
+                        return;
+                    }
+                    self.attachResponseOrCancel(idx, owned, .sending_response);
                 },
-                .blocked_stream_window => {
-                    // This stream's own send window is 0; skip it so siblings with credit proceed!
-                    idx = (idx + 1) % self.streams.items.len;
-                    visited += 1;
-                },
-                .blocked_conn_window => {
-                    // Connection send window is 0: other streams still needing HEADERS
-                    // or 0-byte END_STREAM may still make progress, so continue scanning.
-                    idx = (idx + 1) % self.streams.items.len;
-                    visited += 1;
-                },
-                .blocked_output => {
-                    // Engine output queue is full: stop until caller polls output.
-                    self.rr_cursor = idx;
-                    break;
+                .failed => {
+                    self.attachBareErrorOrCancel(idx, 500, .sending_response);
                 },
             }
         }
 
-        return result;
-    }
-
-    // ========================================================================
-    // Inbound event handlers
-    // ========================================================================
-
-    fn onRequestHeaders(
-        self: *Session,
-        event: dunga.engine.HeadersEvent,
-        body_deadline_ns: ?dunga.engine.Instant,
-    ) void {
-        if (self.findIndex(event.stream_id) != null) {
-            self.queueCancel(event.stream_id, 0x1); // PROTOCOL_ERROR
-            return;
-        }
-        if (self.streams.items.len >= self.config.max_concurrent_streams) {
-            self.queueCancel(event.stream_id, 0x7); // REFUSED_STREAM
-            return;
-        }
-
-        const limits = self.config.request_limits;
-        const head = message.validateRequestFields(event.fields) catch {
-            self.queueCancel(event.stream_id, 0x1); // PROTOCOL_ERROR
-            return;
-        };
-        if (head.is_connect) {
-            self.queueCancel(event.stream_id, 0x1);
-            return;
-        }
-        const method = methodOf(head.method) catch {
-            self.queueCancel(event.stream_id, 0x1);
-            return;
-        };
-        const path = head.path orelse {
-            self.queueCancel(event.stream_id, 0x1);
-            return;
-        };
-
-        // Check header count, header bytes, and host presence BEFORE allocating.
-        var host: ?[]const u8 = head.authority;
-        var header_count: usize = 0;
-        var header_bytes: usize = 0;
-        for (event.fields) |field| {
-            if (field.name[0] == ':') continue;
-            if (eql(u8, field.name, "host")) {
-                host = field.value;
-                continue;
+        /// Convenience synchronous dispatcher for single-threaded / in-memory drivers:
+        /// dispatches all ready streams inline once each.
+        pub fn dispatchReadyInline(self: *Self, app: anytype) usize {
+            var count: usize = 0;
+            while (self.takeReadyDispatch()) |prepared_val| {
+                var prepared = prepared_val;
+                var req = prepared.requestView();
+                const outcome: DispatchOutcome = blk: {
+                    const res = if (self.config.handler_hooks) |hooks| inner: {
+                        hooks.begin(hooks.context);
+                        defer hooks.end(hooks.context);
+                        break :inner app.dispatch(&req);
+                    } else app.dispatch(&req);
+                    break :blk if (res) |r| .{ .response = r } else |_| .failed;
+                };
+                const sid = prepared.stream_id;
+                prepared.deinit();
+                self.completeDispatch(sid, outcome);
+                count += 1;
             }
-            header_count += 1;
-            const field_len = std.math.add(usize, field.name.len, field.value.len) catch {
-                self.rejectBeforeStream(event.stream_id, event.end_stream, 431);
-                return;
-            };
-            header_bytes = std.math.add(usize, header_bytes, field_len) catch {
-                self.rejectBeforeStream(event.stream_id, event.end_stream, 431);
-                return;
-            };
-        }
-        const resolved_host = host orelse {
-            self.rejectBeforeStream(event.stream_id, event.end_stream, 400);
-            return;
-        };
-        header_count += 1;
-        header_bytes = std.math.add(usize, header_bytes, "host".len + resolved_host.len) catch {
-            self.rejectBeforeStream(event.stream_id, event.end_stream, 431);
-            return;
-        };
-        if (header_count > limits.max_headers or header_bytes > limits.header_bytes) {
-            self.rejectBeforeStream(event.stream_id, event.end_stream, 431);
-            return;
+            return count;
         }
 
-        // Check aggregate connection memory budget BEFORE allocating RequestArena.
-        const est_head_bytes = std.math.add(usize, path.len, header_bytes) catch {
-            self.queueCancel(event.stream_id, 0xb); // ENHANCE_YOUR_CALM
-            return;
-        };
-        if (!self.canReserveMemory(est_head_bytes)) {
-            self.queueCancel(event.stream_id, 0xb); // ENHANCE_YOUR_CALM
-            return;
-        }
+        /// Advances receive-credit WINDOW_UPDATEs, pending stream cancellations,
+        /// and resumable response output across all streams in fair round-robin order.
+        ///
+        /// Tracks connection send window and per-stream send window separately so
+        /// one stalled stream cannot starve sibling streams with available credit.
+        pub fn pumpOutput(self: *Self, engine: *EngineType) PumpResult {
+            var result: PumpResult = .{};
+            if (engine.state() == .closed or engine.state() == .canceled) return result;
 
-        // Allocate RequestArena on the heap so it has a stable address for PreparedDispatch.
-        const arena = self.allocator.create(zoda.request.RequestArena) catch {
-            self.queueCancel(event.stream_id, 0x2); // INTERNAL_ERROR
-            return;
-        };
-        arena.* = zoda.request.parseOriginForm(self.allocator, limits, path) catch |err| {
-            self.allocator.destroy(arena);
-            self.rejectBeforeStream(event.stream_id, event.end_stream, zoda.buffering.parseErrorStatus(err));
-            return;
-        };
-        var arena_owned = true;
-        errdefer if (arena_owned) {
-            arena.deinit();
-            self.allocator.destroy(arena);
-        };
+            // 1. Return receive flow-control credit (connection-level first, then per-stream).
+            if (self.flushConsumeCredits(engine)) {
+                result.made_progress = true;
+            }
 
-        // Copy headers into arena (borrowing event.fields only during this call).
-        const hdr_al = arena.allocator();
-        const tmp_headers = hdr_al.alloc(zoda.request.Header, header_count) catch {
-            arena.deinit();
-            self.allocator.destroy(arena);
-            self.rejectBeforeStream(event.stream_id, event.end_stream, 500);
-            return;
-        };
-        var idx: usize = 0;
-        for (event.fields) |field| {
-            if (field.name[0] == ':') continue;
-            if (eql(u8, field.name, "host")) continue;
-            tmp_headers[idx] = .{ .name = field.name, .value = field.value };
-            idx += 1;
-        }
-        tmp_headers[idx] = .{ .name = "host", .value = resolved_host };
-        arena.copyHeaders(tmp_headers) catch |err| {
-            arena.deinit();
-            self.allocator.destroy(arena);
-            self.rejectBeforeStream(event.stream_id, event.end_stream, zoda.buffering.requestHeaderStatus(err));
-            return;
-        };
+            // 2. Flush any deferred RST_STREAM cancellations.
+            if (self.flushPendingCancels(engine)) {
+                result.made_progress = true;
+            }
 
-        // Effective per-route body limit decided from decoded segments before reading body.
-        const max_body = zoda.transport.bodyLimitFor(
-            self.config.body_limit_rules,
-            arena.segments,
-            limits.max_body_bytes,
-        );
+            // 3. Fair round-robin across streams with pending responses.
+            const n = self.streams.items.len;
+            if (n == 0) return result;
+            if (self.rr_cursor >= n) self.rr_cursor = 0;
 
-        // Content-Length consistency check if END_STREAM is already set.
-        if (event.end_stream) {
-            if (head.content_length) |cl| {
-                if (cl != 0) {
-                    arena.deinit();
-                    self.allocator.destroy(arena);
-                    self.rejectBeforeStream(event.stream_id, true, 400);
-                    return;
+            var visited: usize = 0;
+            var idx = self.rr_cursor;
+            while (visited < self.streams.items.len and self.streams.items.len > 0) {
+                if (idx >= self.streams.items.len) idx = 0;
+                const s = &self.streams.items[idx];
+                if (s.phase != .sending_response and s.phase != .rejected_sending) {
+                    idx = (idx + 1) % self.streams.items.len;
+                    visited += 1;
+                    continue;
+                }
+
+                switch (self.pumpStreamResponse(engine, idx)) {
+                    .completed => {
+                        result.made_progress = true;
+                        result.completed_streams += 1;
+                        // Stream at `idx` was removed; keep `idx` at next element.
+                        if (self.streams.items.len > 0) {
+                            self.rr_cursor = idx % self.streams.items.len;
+                        } else {
+                            self.rr_cursor = 0;
+                        }
+                        // Do not increment `visited` since list shrank, or cap safely.
+                        continue;
+                    },
+                    .progressed => {
+                        result.made_progress = true;
+                        // Advance cursor past this stream so sibling streams get fair turns.
+                        idx = (idx + 1) % self.streams.items.len;
+                        self.rr_cursor = idx;
+                        visited += 1;
+                    },
+                    .blocked_stream_window => {
+                        // This stream's own send window is 0; skip it so siblings with credit proceed!
+                        idx = (idx + 1) % self.streams.items.len;
+                        visited += 1;
+                    },
+                    .blocked_conn_window => {
+                        // Connection send window is 0: other streams still needing HEADERS
+                        // or 0-byte END_STREAM may still make progress, so continue scanning.
+                        idx = (idx + 1) % self.streams.items.len;
+                        visited += 1;
+                    },
+                    .blocked_output => {
+                        // Engine output queue is full: stop until caller polls output.
+                        self.rr_cursor = idx;
+                        break;
+                    },
                 }
             }
+
+            return result;
         }
 
-        // Check declared Content-Length against effective body limit BEFORE reading any DATA.
-        if (head.content_length) |cl| {
-            if (cl > max_body) {
-                var head_view = arena.requestView(method);
-                const resp = self.renderBodyTooLarge(&head_view, max_body);
+        // ========================================================================
+        // Inbound event handlers
+        // ========================================================================
+
+        fn onRequestHeaders(
+            self: *Self,
+            event: dunga.engine.HeadersEvent,
+            body_deadline_ns: ?dunga.engine.Instant,
+        ) void {
+            if (self.findIndex(event.stream_id) != null) {
+                self.queueCancel(event.stream_id, 0x1); // PROTOCOL_ERROR
+                return;
+            }
+            if (self.streams.items.len >= self.config.max_concurrent_streams) {
+                self.queueCancel(event.stream_id, 0x7); // REFUSED_STREAM
+                return;
+            }
+
+            const limits = self.config.request_limits;
+            const head = message.validateRequestFields(event.fields) catch {
+                self.queueCancel(event.stream_id, 0x1); // PROTOCOL_ERROR
+                return;
+            };
+            if (head.is_connect) {
+                self.queueCancel(event.stream_id, 0x1);
+                return;
+            }
+            const method = methodOf(head.method) catch {
+                self.queueCancel(event.stream_id, 0x1);
+                return;
+            };
+            const path = head.path orelse {
+                self.queueCancel(event.stream_id, 0x1);
+                return;
+            };
+
+            // Check header count, header bytes, and host presence BEFORE allocating.
+            var host: ?[]const u8 = head.authority;
+            var header_count: usize = 0;
+            var header_bytes: usize = 0;
+            for (event.fields) |field| {
+                if (field.name[0] == ':') continue;
+                if (eql(u8, field.name, "host")) {
+                    host = field.value;
+                    continue;
+                }
+                header_count += 1;
+                const field_len = std.math.add(usize, field.name.len, field.value.len) catch {
+                    self.rejectBeforeStream(event.stream_id, event.end_stream, 431);
+                    return;
+                };
+                header_bytes = std.math.add(usize, header_bytes, field_len) catch {
+                    self.rejectBeforeStream(event.stream_id, event.end_stream, 431);
+                    return;
+                };
+            }
+            const resolved_host = host orelse {
+                self.rejectBeforeStream(event.stream_id, event.end_stream, 400);
+                return;
+            };
+            header_count += 1;
+            header_bytes = std.math.add(usize, header_bytes, "host".len + resolved_host.len) catch {
+                self.rejectBeforeStream(event.stream_id, event.end_stream, 431);
+                return;
+            };
+            if (header_count > limits.max_headers or header_bytes > limits.header_bytes) {
+                self.rejectBeforeStream(event.stream_id, event.end_stream, 431);
+                return;
+            }
+
+            // Check aggregate connection memory budget BEFORE allocating RequestArena.
+            const est_head_bytes = std.math.add(usize, path.len, header_bytes) catch {
+                self.queueCancel(event.stream_id, 0xb); // ENHANCE_YOUR_CALM
+                return;
+            };
+            if (!self.canReserveMemory(est_head_bytes)) {
+                self.queueCancel(event.stream_id, 0xb); // ENHANCE_YOUR_CALM
+                return;
+            }
+
+            // Allocate RequestArena on the heap so it has a stable address for PreparedDispatch.
+            const arena = self.allocator.create(zoda.request.RequestArena) catch {
+                self.queueCancel(event.stream_id, 0x2); // INTERNAL_ERROR
+                return;
+            };
+            arena.* = zoda.request.parseOriginForm(self.allocator, limits, path) catch |err| {
+                self.allocator.destroy(arena);
+                self.rejectBeforeStream(event.stream_id, event.end_stream, zoda.buffering.parseErrorStatus(err));
+                return;
+            };
+            var arena_owned = true;
+            errdefer if (arena_owned) {
                 arena.deinit();
                 self.allocator.destroy(arena);
-                self.createRejectedStream(event.stream_id, head.is_head, event.end_stream, resp);
-                return;
-            }
-        }
+            };
 
-        // Open BodySink if configured and the request may carry a body.
-        var sink_open: ?zoda.transport.BodySink = null;
-        var body_streamed = false;
-        var body_sink_ctx: ?*anyopaque = null;
-        const may_have_body = !event.end_stream or (head.content_length != null and head.content_length.? != 0);
-        if (may_have_body) {
-            if (self.config.body_stream) |hook| {
-                var head_view = arena.requestView(method);
-                const opened = hook.open(hook.context, &head_view, arena.allocator(), max_body) catch {
+            // Copy headers into arena (borrowing event.fields only during this call).
+            const hdr_al = arena.allocator();
+            const tmp_headers = hdr_al.alloc(zoda.request.Header, header_count) catch {
+                arena.deinit();
+                self.allocator.destroy(arena);
+                self.rejectBeforeStream(event.stream_id, event.end_stream, 500);
+                return;
+            };
+            var idx: usize = 0;
+            for (event.fields) |field| {
+                if (field.name[0] == ':') continue;
+                if (eql(u8, field.name, "host")) continue;
+                tmp_headers[idx] = .{ .name = field.name, .value = field.value };
+                idx += 1;
+            }
+            tmp_headers[idx] = .{ .name = "host", .value = resolved_host };
+            arena.copyHeaders(tmp_headers) catch |err| {
+                arena.deinit();
+                self.allocator.destroy(arena);
+                self.rejectBeforeStream(event.stream_id, event.end_stream, zoda.buffering.requestHeaderStatus(err));
+                return;
+            };
+
+            // Effective per-route body limit decided from decoded segments before reading body.
+            const max_body = zoda.transport.bodyLimitFor(
+                self.config.body_limit_rules,
+                arena.segments,
+                limits.max_body_bytes,
+            );
+
+            // Content-Length consistency check if END_STREAM is already set.
+            if (event.end_stream) {
+                if (head.content_length) |cl| {
+                    if (cl != 0) {
+                        arena.deinit();
+                        self.allocator.destroy(arena);
+                        self.rejectBeforeStream(event.stream_id, true, 400);
+                        return;
+                    }
+                }
+            }
+
+            // Check declared Content-Length against effective body limit BEFORE reading any DATA.
+            if (head.content_length) |cl| {
+                if (cl > max_body) {
+                    var head_view = arena.requestView(method);
+                    const resp = self.renderBodyTooLarge(&head_view, max_body);
                     arena.deinit();
                     self.allocator.destroy(arena);
-                    self.rejectBeforeStream(event.stream_id, event.end_stream, 500);
-                    return;
-                };
-                if (opened) |sink| {
-                    sink_open = sink;
-                    body_streamed = true;
-                    body_sink_ctx = sink.context;
-                }
-            }
-        }
-
-        var body_buf: ?zoda.buffering.BoundedAccumulator = null;
-        if (!event.end_stream and !body_streamed) {
-            body_buf = zoda.buffering.BoundedAccumulator.init(arena.allocator(), max_body);
-        }
-
-        self.streams.append(self.allocator, .{
-            .id = event.stream_id,
-            .phase = if (event.end_stream) .ready_to_dispatch else .receiving_body,
-            .method = method,
-            .is_head = head.is_head,
-            .remote_end_stream = event.end_stream,
-            .expected_content_length = head.content_length,
-            .received_body_bytes = 0,
-            .max_body_bytes = max_body,
-            .arena = arena,
-            .body_buffer = body_buf,
-            .sink = sink_open,
-            .body_streamed = body_streamed,
-            .body_sink_ctx = body_sink_ctx,
-            .request_memory_bytes = est_head_bytes,
-            .body_deadline_ns = if (event.end_stream) null else body_deadline_ns,
-        }) catch {
-            if (sink_open) |sink| sink.abort(sink.context);
-            arena.deinit();
-            self.allocator.destroy(arena);
-            self.queueCancel(event.stream_id, 0x2);
-            return;
-        };
-        arena_owned = false;
-        self.recordStreamOpened();
-        self.addMemory(est_head_bytes);
-    }
-
-    fn onData(self: *Session, event: dunga.engine.DataEvent) void {
-        const idx = self.findIndex(event.stream_id) orelse {
-            // Unknown or already-removed stream: still return connection flow-control credit!
-            if (event.flow_bytes > 0) self.conn_pending_consume_bytes += event.flow_bytes;
-            return;
-        };
-
-        const s = &self.streams.items[idx];
-        if (event.end_stream) s.remote_end_stream = true;
-
-        // Account for receive flow-control credit (including padding).
-        if (event.flow_bytes > 0) {
-            if (!event.end_stream and s.phase == .receiving_body) {
-                s.pending_consume_bytes += event.flow_bytes;
-            } else {
-                self.conn_pending_consume_bytes += event.flow_bytes;
-            }
-        }
-
-        if (s.phase != .receiving_body) {
-            // Already rejected (e.g. 413 on HEADERS): discard DATA, never dispatch.
-            return;
-        }
-
-        const new_total = std.math.add(u64, s.received_body_bytes, event.bytes.len) catch {
-            self.rejectActiveBody(idx, 413, true);
-            return;
-        };
-
-        // Check declared Content-Length before accepting bytes.
-        if (s.expected_content_length) |cl| {
-            if (new_total > cl) {
-                self.rejectActiveBody(idx, 400, false);
-                return;
-            }
-        }
-
-        // Check effective per-route body limit before allocating/writing.
-        if (new_total > s.max_body_bytes) {
-            self.rejectActiveBody(idx, 413, true);
-            return;
-        }
-
-        if (event.bytes.len > 0) {
-            if (s.sink) |sink| {
-                sink.write(sink.context, event.bytes) catch |err| {
-                    const status: u16 = if (err == error.InvalidBody) 400 else 500;
-                    self.rejectActiveBody(idx, status, false);
-                    return;
-                };
-            } else {
-                // Check aggregate connection memory bound BEFORE copying DATA.
-                if (!self.canReserveMemory(event.bytes.len)) {
-                    self.cancelAndRemoveAt(idx, 0xb); // ENHANCE_YOUR_CALM
+                    self.createRejectedStream(event.stream_id, head.is_head, event.end_stream, resp);
                     return;
                 }
-                s.body_buffer.?.append(event.bytes) catch |err| switch (err) {
-                    error.BodyTooLarge => {
-                        self.rejectActiveBody(idx, 413, true);
+            }
+
+            // Open BodySink if configured and the request may carry a body.
+            var sink_open: ?zoda.transport.BodySink = null;
+            var body_streamed = false;
+            var body_sink_ctx: ?*anyopaque = null;
+            const may_have_body = !event.end_stream or (head.content_length != null and head.content_length.? != 0);
+            if (may_have_body) {
+                if (self.config.body_stream) |hook| {
+                    var head_view = arena.requestView(method);
+                    const opened = hook.open(hook.context, &head_view, arena.allocator(), max_body) catch {
+                        arena.deinit();
+                        self.allocator.destroy(arena);
+                        self.rejectBeforeStream(event.stream_id, event.end_stream, 500);
                         return;
-                    },
-                    error.OutOfMemory => {
-                        self.rejectActiveBody(idx, 500, false);
-                        return;
-                    },
-                };
-                s.request_memory_bytes += event.bytes.len;
-                self.addMemory(event.bytes.len);
+                    };
+                    if (opened) |sink| {
+                        sink_open = sink;
+                        body_streamed = true;
+                        body_sink_ctx = sink.context;
+                    }
+                }
             }
-            s.received_body_bytes = new_total;
+
+            var body_buf: ?zoda.buffering.BoundedAccumulator = null;
+            if (!event.end_stream and !body_streamed) {
+                body_buf = zoda.buffering.BoundedAccumulator.init(arena.allocator(), max_body);
+            }
+
+            self.streams.append(self.allocator, .{
+                .id = event.stream_id,
+                .phase = if (event.end_stream) .ready_to_dispatch else .receiving_body,
+                .method = method,
+                .is_head = head.is_head,
+                .remote_end_stream = event.end_stream,
+                .expected_content_length = head.content_length,
+                .received_body_bytes = 0,
+                .max_body_bytes = max_body,
+                .arena = arena,
+                .body_buffer = body_buf,
+                .sink = sink_open,
+                .body_streamed = body_streamed,
+                .body_sink_ctx = body_sink_ctx,
+                .request_memory_bytes = est_head_bytes,
+                .body_deadline_ns = if (event.end_stream) null else body_deadline_ns,
+            }) catch {
+                if (sink_open) |sink| sink.abort(sink.context);
+                arena.deinit();
+                self.allocator.destroy(arena);
+                self.queueCancel(event.stream_id, 0x2);
+                return;
+            };
+            arena_owned = false;
+            self.recordStreamOpened();
+            self.addMemory(est_head_bytes);
         }
 
-        if (event.end_stream) {
-            self.finalizeRequestBody(idx);
-        }
-    }
+        fn onData(self: *Self, event: dunga.engine.DataEvent) void {
+            const idx = self.findIndex(event.stream_id) orelse {
+                // Unknown or already-removed stream: still return connection flow-control credit!
+                if (event.flow_bytes > 0) self.conn_pending_consume_bytes += event.flow_bytes;
+                return;
+            };
 
-    fn onTrailers(self: *Session, event: dunga.engine.HeadersEvent) void {
-        const idx = self.findIndex(event.stream_id) orelse return;
-        const s = &self.streams.items[idx];
-        if (event.end_stream) s.remote_end_stream = true;
+            const s = &self.streams.items[idx];
+            if (event.end_stream) s.remote_end_stream = true;
 
-        if (s.phase != .receiving_body) return;
-        if (!event.end_stream) {
-            self.rejectActiveBody(idx, 400, false);
-            return;
-        }
+            // Account for receive flow-control credit (including padding).
+            if (event.flow_bytes > 0) {
+                if (!event.end_stream and s.phase == .receiving_body) {
+                    s.pending_consume_bytes += event.flow_bytes;
+                } else {
+                    self.conn_pending_consume_bytes += event.flow_bytes;
+                }
+            }
 
-        const limits = self.config.request_limits;
-
-        // Validate trailers strictly and check limits BEFORE allocating.
-        if (event.fields.len > limits.max_trailers) {
-            self.rejectActiveBody(idx, 431, false);
-            return;
-        }
-        var total_trailer_bytes: usize = 0;
-        for (event.fields, 0..) |f, fi| {
-            if (f.name.len == 0 or f.name[0] == ':') {
-                self.rejectActiveBody(idx, 400, false);
+            if (s.phase != .receiving_body) {
+                // Already rejected (e.g. 413 on HEADERS): discard DATA, never dispatch.
                 return;
             }
-            if (!message.isFieldNameValid(f.name) or !message.isFieldValueValid(f.value)) {
-                self.rejectActiveBody(idx, 400, false);
+
+            const new_total = std.math.add(u64, s.received_body_bytes, event.bytes.len) catch {
+                self.rejectActiveBody(idx, 413, true);
                 return;
-            }
-            if (!zoda.transport.trailerAllowed(f.name)) {
-                self.rejectActiveBody(idx, 400, false);
-                return;
-            }
-            // Reject duplicate trailer names (case-insensitive).
-            for (event.fields[0..fi]) |prev| {
-                if (std.ascii.eqlIgnoreCase(prev.name, f.name)) {
+            };
+
+            // Check declared Content-Length before accepting bytes.
+            if (s.expected_content_length) |cl| {
+                if (new_total > cl) {
                     self.rejectActiveBody(idx, 400, false);
                     return;
                 }
             }
-            const flen = std.math.add(usize, f.name.len, f.value.len) catch {
-                self.rejectActiveBody(idx, 431, false);
+
+            // Check effective per-route body limit before allocating/writing.
+            if (new_total > s.max_body_bytes) {
+                self.rejectActiveBody(idx, 413, true);
                 return;
-            };
-            total_trailer_bytes = std.math.add(usize, total_trailer_bytes, flen) catch {
-                self.rejectActiveBody(idx, 431, false);
-                return;
-            };
-        }
-        if (total_trailer_bytes > limits.trailer_bytes) {
-            self.rejectActiveBody(idx, 431, false);
-            return;
-        }
-        if (!self.canReserveMemory(total_trailer_bytes)) {
-            self.cancelAndRemoveAt(idx, 0xb); // ENHANCE_YOUR_CALM
-            return;
+            }
+
+            if (event.bytes.len > 0) {
+                if (s.sink) |sink| {
+                    sink.write(sink.context, event.bytes) catch |err| {
+                        const status: u16 = if (err == error.InvalidBody) 400 else 500;
+                        self.rejectActiveBody(idx, status, false);
+                        return;
+                    };
+                } else {
+                    // Check aggregate connection memory bound BEFORE copying DATA.
+                    if (!self.canReserveMemory(event.bytes.len)) {
+                        self.cancelAndRemoveAt(idx, 0xb); // ENHANCE_YOUR_CALM
+                        return;
+                    }
+                    s.body_buffer.?.append(event.bytes) catch |err| switch (err) {
+                        error.BodyTooLarge => {
+                            self.rejectActiveBody(idx, 413, true);
+                            return;
+                        },
+                        error.OutOfMemory => {
+                            self.rejectActiveBody(idx, 500, false);
+                            return;
+                        },
+                    };
+                    s.request_memory_bytes += event.bytes.len;
+                    self.addMemory(event.bytes.len);
+                }
+                s.received_body_bytes = new_total;
+            }
+
+            if (event.end_stream) {
+                self.finalizeRequestBody(idx);
+            }
         }
 
-        // Copy allowlisted trailers into RequestArena.trailers (separate from headers).
-        const arena = s.arena.?;
-        const al = arena.allocator();
-        const copied = al.alloc(zoda.request.Trailer, event.fields.len) catch {
-            self.rejectActiveBody(idx, 500, false);
-            return;
-        };
-        for (event.fields, 0..) |f, fi| {
-            copied[fi] = .{
-                .name = al.dupe(u8, f.name) catch {
-                    self.rejectActiveBody(idx, 500, false);
-                    return;
-                },
-                .value = al.dupe(u8, f.value) catch {
-                    self.rejectActiveBody(idx, 500, false);
-                    return;
-                },
-            };
-        }
-        arena.trailers = copied;
-        s.request_memory_bytes += total_trailer_bytes;
-        self.addMemory(total_trailer_bytes);
+        fn onTrailers(self: *Self, event: dunga.engine.HeadersEvent) void {
+            const idx = self.findIndex(event.stream_id) orelse return;
+            const s = &self.streams.items[idx];
+            if (event.end_stream) s.remote_end_stream = true;
 
-        self.finalizeRequestBody(idx);
-    }
-
-    fn finalizeRequestBody(self: *Session, idx: usize) void {
-        const s = &self.streams.items[idx];
-        // Verify Content-Length exact match.
-        if (s.expected_content_length) |cl| {
-            if (s.received_body_bytes != cl) {
+            if (s.phase != .receiving_body) return;
+            if (!event.end_stream) {
                 self.rejectActiveBody(idx, 400, false);
                 return;
             }
-        }
-        // Finalize buffered body or finish BodySink.
-        if (s.sink) |sink| {
-            // Clear sink before calling finish: per BodySink contract, do not
-            // abort after finish even if finish fails.
-            s.sink = null;
-            sink.finish(sink.context) catch |err| {
-                const status: u16 = if (err == error.InvalidBody) 400 else 500;
-                self.rejectActiveBody(idx, status, false);
+
+            const limits = self.config.request_limits;
+
+            // Validate trailers strictly and check limits BEFORE allocating.
+            if (event.fields.len > limits.max_trailers) {
+                self.rejectActiveBody(idx, 431, false);
                 return;
-            };
-        } else if (s.body_buffer) |*buf| {
-            s.arena.?.body = buf.toOwnedSlice() catch {
+            }
+            var total_trailer_bytes: usize = 0;
+            for (event.fields, 0..) |f, fi| {
+                if (f.name.len == 0 or f.name[0] == ':') {
+                    self.rejectActiveBody(idx, 400, false);
+                    return;
+                }
+                if (!message.isFieldNameValid(f.name) or !message.isFieldValueValid(f.value)) {
+                    self.rejectActiveBody(idx, 400, false);
+                    return;
+                }
+                if (!zoda.transport.trailerAllowed(f.name)) {
+                    self.rejectActiveBody(idx, 400, false);
+                    return;
+                }
+                // Reject duplicate trailer names (case-insensitive).
+                for (event.fields[0..fi]) |prev| {
+                    if (std.ascii.eqlIgnoreCase(prev.name, f.name)) {
+                        self.rejectActiveBody(idx, 400, false);
+                        return;
+                    }
+                }
+                const flen = std.math.add(usize, f.name.len, f.value.len) catch {
+                    self.rejectActiveBody(idx, 431, false);
+                    return;
+                };
+                total_trailer_bytes = std.math.add(usize, total_trailer_bytes, flen) catch {
+                    self.rejectActiveBody(idx, 431, false);
+                    return;
+                };
+            }
+            if (total_trailer_bytes > limits.trailer_bytes) {
+                self.rejectActiveBody(idx, 431, false);
+                return;
+            }
+            if (!self.canReserveMemory(total_trailer_bytes)) {
+                self.cancelAndRemoveAt(idx, 0xb); // ENHANCE_YOUR_CALM
+                return;
+            }
+
+            // Copy allowlisted trailers into RequestArena.trailers (separate from headers).
+            const arena = s.arena.?;
+            const al = arena.allocator();
+            const copied = al.alloc(zoda.request.Trailer, event.fields.len) catch {
                 self.rejectActiveBody(idx, 500, false);
                 return;
             };
-            s.body_buffer = null;
-        }
-
-        // Transfer any stream-level unconsumed credit to connection-level now that
-        // the remote side has closed its write half.
-        if (s.pending_consume_bytes > 0) {
-            self.conn_pending_consume_bytes += s.pending_consume_bytes;
-            s.pending_consume_bytes = 0;
-        }
-        s.body_deadline_ns = null;
-        s.phase = .ready_to_dispatch;
-    }
-
-    fn onStreamReset(self: *Session, stream_id: StreamId) void {
-        const idx = self.findIndex(stream_id) orelse return;
-        self.removeStreamOnResetAt(idx);
-    }
-
-    // ========================================================================
-    // Rejection & cleanup helpers
-    // ========================================================================
-
-    fn renderBodyTooLarge(
-        self: *Session,
-        head_view: *zoda.router.Request,
-        limit: usize,
-    ) zoda.response.Response {
-        if (self.config.on_body_too_large) |hook| render: {
-            var res = hook.render(hook.context, head_view, limit) catch break :render;
-            if (res.status_code < 200 or res.status_code > 599) {
-                res.deinit();
-                break :render;
+            for (event.fields, 0..) |f, fi| {
+                copied[fi] = .{
+                    .name = al.dupe(u8, f.name) catch {
+                        self.rejectActiveBody(idx, 500, false);
+                        return;
+                    },
+                    .value = al.dupe(u8, f.value) catch {
+                        self.rejectActiveBody(idx, 500, false);
+                        return;
+                    },
+                };
             }
-            return res;
-        }
-        var bare = zoda.response.Response.init(self.allocator);
-        bare.status_code = 413;
-        bare.handled = true;
-        return bare;
-    }
+            arena.trailers = copied;
+            s.request_memory_bytes += total_trailer_bytes;
+            self.addMemory(total_trailer_bytes);
 
-    fn rejectBeforeStream(self: *Session, stream_id: StreamId, remote_end_stream: bool, status_code: u16) void {
-        var bare = zoda.response.Response.init(self.allocator);
-        bare.status_code = status_code;
-        bare.handled = true;
-        self.createRejectedStream(stream_id, false, remote_end_stream, bare);
-    }
+            self.finalizeRequestBody(idx);
+        }
 
-    fn createRejectedStream(
-        self: *Session,
-        stream_id: StreamId,
-        is_head: bool,
-        remote_end_stream: bool,
-        res: zoda.response.Response,
-    ) void {
-        var owned = res;
-        const resp_bytes = responseMemoryBytes(&owned);
-        if (self.pending_response_count >= self.config.max_pending_responses or !self.canReserveMemory(resp_bytes)) {
-            self.memory_limit_rejections += 1;
-            owned.deinit();
-            self.queueCancel(stream_id, 0xb); // ENHANCE_YOUR_CALM
-            return;
-        }
-        self.streams.append(self.allocator, .{
-            .id = stream_id,
-            .phase = .rejected_sending,
-            .is_head = is_head,
-            .remote_end_stream = remote_end_stream,
-            .pending_response = .{
-                .response = owned,
-                .is_head = is_head,
-            },
-            .response_memory_bytes = resp_bytes,
-        }) catch {
-            owned.deinit();
-            self.queueCancel(stream_id, 0x2);
-            return;
-        };
-        self.recordStreamOpened();
-        self.pending_response_count += 1;
-        if (self.pending_response_count > self.pending_responses_peak) {
-            self.pending_responses_peak = self.pending_response_count;
-        }
-        self.addMemory(resp_bytes);
-    }
+        fn finalizeRequestBody(self: *Self, idx: usize) void {
+            const s = &self.streams.items[idx];
+            // Verify Content-Length exact match.
+            if (s.expected_content_length) |cl| {
+                if (s.received_body_bytes != cl) {
+                    self.rejectActiveBody(idx, 400, false);
+                    return;
+                }
+            }
+            // Finalize buffered body or finish BodySink.
+            if (s.sink) |sink| {
+                // Clear sink before calling finish: per BodySink contract, do not
+                // abort after finish even if finish fails.
+                s.sink = null;
+                sink.finish(sink.context) catch |err| {
+                    const status: u16 = if (err == error.InvalidBody) 400 else 500;
+                    self.rejectActiveBody(idx, status, false);
+                    return;
+                };
+            } else if (s.body_buffer) |*buf| {
+                s.arena.?.body = buf.toOwnedSlice() catch {
+                    self.rejectActiveBody(idx, 500, false);
+                    return;
+                };
+                s.body_buffer = null;
+            }
 
-    fn rejectActiveBody(self: *Session, idx: usize, status_code: u16, use_too_large_hook: bool) void {
-        const s = &self.streams.items[idx];
-        // Abort any unfinished sink immediately.
-        if (s.sink) |sink| {
-            s.sink = null;
-            sink.abort(sink.context);
+            // Transfer any stream-level unconsumed credit to connection-level now that
+            // the remote side has closed its write half.
+            if (s.pending_consume_bytes > 0) {
+                self.conn_pending_consume_bytes += s.pending_consume_bytes;
+                s.pending_consume_bytes = 0;
+            }
+            s.body_deadline_ns = null;
+            s.phase = .ready_to_dispatch;
         }
-        // Transfer any stream credit to connection level.
-        if (s.pending_consume_bytes > 0) {
-            self.conn_pending_consume_bytes += s.pending_consume_bytes;
-            s.pending_consume_bytes = 0;
+
+        fn onStreamReset(self: *Self, stream_id: StreamId) void {
+            const idx = self.findIndex(stream_id) orelse return;
+            self.removeStreamOnResetAt(idx);
         }
-        // Build rejection response (running on_body_too_large with head view before destroying arena).
-        const resp: zoda.response.Response = if (use_too_large_hook) blk: {
-            var head_view = s.arena.?.requestView(s.method);
-            head_view.body = &.{};
-            break :blk self.renderBodyTooLarge(&head_view, s.max_body_bytes);
-        } else blk: {
+
+        // ========================================================================
+        // Rejection & cleanup helpers
+        // ========================================================================
+
+        fn renderBodyTooLarge(
+            self: *Self,
+            head_view: *zoda.router.Request,
+            limit: usize,
+        ) zoda.response.Response {
+            if (self.config.on_body_too_large) |hook| render: {
+                var res = hook.render(hook.context, head_view, limit) catch break :render;
+                if (res.status_code < 200 or res.status_code > 599) {
+                    res.deinit();
+                    break :render;
+                }
+                return res;
+            }
+            var bare = zoda.response.Response.init(self.allocator);
+            bare.status_code = 413;
+            bare.handled = true;
+            return bare;
+        }
+
+        fn rejectBeforeStream(self: *Self, stream_id: StreamId, remote_end_stream: bool, status_code: u16) void {
             var bare = zoda.response.Response.init(self.allocator);
             bare.status_code = status_code;
             bare.handled = true;
-            break :blk bare;
-        };
-        // Release request storage immediately.
-        self.releaseRequestStorage(s);
-        self.attachResponseOrCancel(idx, resp, .rejected_sending);
-    }
-
-    fn attachBareErrorOrCancel(self: *Session, idx: usize, status_code: u16, phase: StreamPhase) void {
-        var bare = zoda.response.Response.init(self.allocator);
-        bare.status_code = status_code;
-        bare.handled = true;
-        self.attachResponseOrCancel(idx, bare, phase);
-    }
-
-    fn attachResponseOrCancel(
-        self: *Session,
-        idx: usize,
-        res: zoda.response.Response,
-        phase: StreamPhase,
-    ) void {
-        var owned = res;
-        const resp_bytes = responseMemoryBytes(&owned);
-        if (self.pending_response_count >= self.config.max_pending_responses or !self.canReserveMemory(resp_bytes)) {
-            self.memory_limit_rejections += 1;
-            owned.deinit();
-            self.cancelAndRemoveAt(idx, 0xb); // ENHANCE_YOUR_CALM
-            return;
+            self.createRejectedStream(stream_id, false, remote_end_stream, bare);
         }
-        const s = &self.streams.items[idx];
-        s.phase = phase;
-        s.pending_response = .{
-            .response = owned,
-            .is_head = s.is_head,
-        };
-        s.response_memory_bytes = resp_bytes;
-        self.pending_response_count += 1;
-        if (self.pending_response_count > self.pending_responses_peak) {
-            self.pending_responses_peak = self.pending_response_count;
-        }
-        self.addMemory(resp_bytes);
-    }
 
-    fn cancelAndRemoveAt(self: *Session, idx: usize, error_code: u62) void {
-        const id = self.streams.items[idx].id;
-        self.removeStreamAt(idx);
-        self.queueCancel(id, error_code);
-    }
-
-    fn removeStreamOnResetAt(self: *Session, idx: usize) void {
-        self.total_reset += 1;
-        self.removeStreamAt(idx);
-    }
-
-    fn removeStreamAt(self: *Session, idx: usize) void {
-        var s = self.streams.orderedRemove(idx);
-        if (self.config.stats) |stats| {
-            _ = stats.streams_active.fetchSub(1, .acq_rel);
-        }
-        if (s.pending_consume_bytes > 0) {
-            self.conn_pending_consume_bytes += s.pending_consume_bytes;
-            s.pending_consume_bytes = 0;
-        }
-        if (s.pending_response != null) {
-            self.pending_response_count -= 1;
-        }
-        self.releaseStreamStorage(&s);
-    }
-
-    fn recordStreamOpened(self: *const Session) void {
-        if (self.config.stats) |stats| {
-            const prev = stats.streams_active.fetchAdd(1, .acq_rel);
-            _ = stats.streams_peak.fetchMax(prev + 1, .monotonic);
-            _ = stats.streams_total.fetchAdd(1, .monotonic);
-        }
-    }
-
-    fn releaseStreamStorage(self: *Session, s: *StreamState) void {
-        self.releaseRequestStorage(s);
-        if (s.pending_response) |*resp| {
-            resp.deinit(self.allocator);
-            s.pending_response = null;
-        }
-        self.subMemory(s.response_memory_bytes);
-        s.response_memory_bytes = 0;
-    }
-
-    fn releaseRequestStorage(self: *Session, s: *StreamState) void {
-        if (s.sink) |sink| {
-            s.sink = null;
-            sink.abort(sink.context);
-        }
-        // body_buffer uses arena's allocator, so just clear reference before destroying arena.
-        s.body_buffer = null;
-        if (s.arena) |arena| {
-            s.arena = null;
-            arena.deinit();
-            self.allocator.destroy(arena);
-        }
-        self.releaseRequestMemory(s);
-    }
-
-    fn releaseRequestMemory(self: *Session, s: *StreamState) void {
-        self.subMemory(s.request_memory_bytes);
-        s.request_memory_bytes = 0;
-    }
-
-    fn queueCancel(self: *Session, stream_id: StreamId, error_code: u62) void {
-        for (self.pending_cancels.items) |c| {
-            if (c.stream_id == stream_id) return;
-        }
-        self.resets_sent += 1;
-        self.pending_cancels.append(self.allocator, .{
-            .stream_id = stream_id,
-            .error_code = error_code,
-        }) catch {};
-    }
-
-    // ========================================================================
-    // Outbound pumping (credits, cancels, resumable responses)
-    // ========================================================================
-
-    fn flushConsumeCredits(self: *Session, engine: *Engine) bool {
-        var progressed = false;
-
-        // Connection-level credit first.
-        while (self.conn_pending_consume_bytes > 0) {
-            const chunk: u32 = @intCast(@min(self.conn_pending_consume_bytes, @as(u64, std.math.maxInt(u31))));
-            _ = engine.send(.{ .consume_data = .{ .stream_id = 0, .bytes = chunk } }) catch |err| switch (err) {
-                error.WouldBlock => return progressed,
-                else => {
-                    self.conn_pending_consume_bytes = 0;
-                    break;
+        fn createRejectedStream(
+            self: *Self,
+            stream_id: StreamId,
+            is_head: bool,
+            remote_end_stream: bool,
+            res: zoda.response.Response,
+        ) void {
+            var owned = res;
+            const resp_bytes = responseMemoryBytes(&owned);
+            if (self.pending_response_count >= self.config.max_pending_responses or !self.canReserveMemory(resp_bytes)) {
+                self.memory_limit_rejections += 1;
+                owned.deinit();
+                self.queueCancel(stream_id, 0xb); // ENHANCE_YOUR_CALM
+                return;
+            }
+            self.streams.append(self.allocator, .{
+                .id = stream_id,
+                .phase = .rejected_sending,
+                .is_head = is_head,
+                .remote_end_stream = remote_end_stream,
+                .pending_response = .{
+                    .response = owned,
+                    .is_head = is_head,
                 },
+                .response_memory_bytes = resp_bytes,
+            }) catch {
+                owned.deinit();
+                self.queueCancel(stream_id, 0x2);
+                return;
             };
-            self.conn_pending_consume_bytes -= chunk;
-            progressed = true;
+            self.recordStreamOpened();
+            self.pending_response_count += 1;
+            if (self.pending_response_count > self.pending_responses_peak) {
+                self.pending_responses_peak = self.pending_response_count;
+            }
+            self.addMemory(resp_bytes);
         }
 
-        // Per-stream credit for streams still receiving DATA.
-        for (self.streams.items) |*s| {
-            while (s.pending_consume_bytes > 0) {
-                const chunk: u32 = @intCast(@min(s.pending_consume_bytes, @as(u64, std.math.maxInt(u31))));
-                const target_stream: StreamId = if (s.remote_end_stream or s.phase != .receiving_body) 0 else s.id;
-                _ = engine.send(.{ .consume_data = .{ .stream_id = target_stream, .bytes = chunk } }) catch |err| switch (err) {
+        fn rejectActiveBody(self: *Self, idx: usize, status_code: u16, use_too_large_hook: bool) void {
+            const s = &self.streams.items[idx];
+            // Abort any unfinished sink immediately.
+            if (s.sink) |sink| {
+                s.sink = null;
+                sink.abort(sink.context);
+            }
+            // Transfer any stream credit to connection level.
+            if (s.pending_consume_bytes > 0) {
+                self.conn_pending_consume_bytes += s.pending_consume_bytes;
+                s.pending_consume_bytes = 0;
+            }
+            // Build rejection response (running on_body_too_large with head view before destroying arena).
+            const resp: zoda.response.Response = if (use_too_large_hook) blk: {
+                var head_view = s.arena.?.requestView(s.method);
+                head_view.body = &.{};
+                break :blk self.renderBodyTooLarge(&head_view, s.max_body_bytes);
+            } else blk: {
+                var bare = zoda.response.Response.init(self.allocator);
+                bare.status_code = status_code;
+                bare.handled = true;
+                break :blk bare;
+            };
+            // Release request storage immediately.
+            self.releaseRequestStorage(s);
+            self.attachResponseOrCancel(idx, resp, .rejected_sending);
+        }
+
+        fn attachBareErrorOrCancel(self: *Self, idx: usize, status_code: u16, phase: StreamPhase) void {
+            var bare = zoda.response.Response.init(self.allocator);
+            bare.status_code = status_code;
+            bare.handled = true;
+            self.attachResponseOrCancel(idx, bare, phase);
+        }
+
+        fn attachResponseOrCancel(
+            self: *Self,
+            idx: usize,
+            res: zoda.response.Response,
+            phase: StreamPhase,
+        ) void {
+            var owned = res;
+            const resp_bytes = responseMemoryBytes(&owned);
+            if (self.pending_response_count >= self.config.max_pending_responses or !self.canReserveMemory(resp_bytes)) {
+                self.memory_limit_rejections += 1;
+                owned.deinit();
+                self.cancelAndRemoveAt(idx, 0xb); // ENHANCE_YOUR_CALM
+                return;
+            }
+            const s = &self.streams.items[idx];
+            s.phase = phase;
+            s.pending_response = .{
+                .response = owned,
+                .is_head = s.is_head,
+            };
+            s.response_memory_bytes = resp_bytes;
+            self.pending_response_count += 1;
+            if (self.pending_response_count > self.pending_responses_peak) {
+                self.pending_responses_peak = self.pending_response_count;
+            }
+            self.addMemory(resp_bytes);
+        }
+
+        fn cancelAndRemoveAt(self: *Self, idx: usize, error_code: u62) void {
+            const id = self.streams.items[idx].id;
+            self.removeStreamAt(idx);
+            self.queueCancel(id, error_code);
+        }
+
+        fn removeStreamOnResetAt(self: *Self, idx: usize) void {
+            self.total_reset += 1;
+            self.removeStreamAt(idx);
+        }
+
+        fn removeStreamAt(self: *Self, idx: usize) void {
+            var s = self.streams.orderedRemove(idx);
+            if (self.config.stats) |stats| {
+                _ = stats.streams_active.fetchSub(1, .acq_rel);
+            }
+            if (s.pending_consume_bytes > 0) {
+                self.conn_pending_consume_bytes += s.pending_consume_bytes;
+                s.pending_consume_bytes = 0;
+            }
+            if (s.pending_response != null) {
+                self.pending_response_count -= 1;
+            }
+            self.releaseStreamStorage(&s);
+        }
+
+        fn recordStreamOpened(self: *const Self) void {
+            if (self.config.stats) |stats| {
+                const prev = stats.streams_active.fetchAdd(1, .acq_rel);
+                _ = stats.streams_peak.fetchMax(prev + 1, .monotonic);
+                _ = stats.streams_total.fetchAdd(1, .monotonic);
+            }
+        }
+
+        fn releaseStreamStorage(self: *Self, s: *StreamState) void {
+            self.releaseRequestStorage(s);
+            if (s.pending_response) |*resp| {
+                resp.deinit(self.allocator);
+                s.pending_response = null;
+            }
+            self.subMemory(s.response_memory_bytes);
+            s.response_memory_bytes = 0;
+        }
+
+        fn releaseRequestStorage(self: *Self, s: *StreamState) void {
+            if (s.sink) |sink| {
+                s.sink = null;
+                sink.abort(sink.context);
+            }
+            // body_buffer uses arena's allocator, so just clear reference before destroying arena.
+            s.body_buffer = null;
+            if (s.arena) |arena| {
+                s.arena = null;
+                arena.deinit();
+                self.allocator.destroy(arena);
+            }
+            self.releaseRequestMemory(s);
+        }
+
+        fn releaseRequestMemory(self: *Self, s: *StreamState) void {
+            self.subMemory(s.request_memory_bytes);
+            s.request_memory_bytes = 0;
+        }
+
+        fn queueCancel(self: *Self, stream_id: StreamId, error_code: u62) void {
+            for (self.pending_cancels.items) |c| {
+                if (c.stream_id == stream_id) return;
+            }
+            self.resets_sent += 1;
+            self.pending_cancels.append(self.allocator, .{
+                .stream_id = stream_id,
+                .error_code = mapCancelCode(error_code),
+            }) catch {};
+        }
+
+        // ========================================================================
+        // Outbound pumping (credits, cancels, resumable responses)
+        // ========================================================================
+
+        fn flushConsumeCredits(self: *Self, engine: *EngineType) bool {
+            if (comptime is_http3) {
+                self.conn_pending_consume_bytes = 0;
+                for (self.streams.items) |*s| {
+                    s.pending_consume_bytes = 0;
+                }
+                return false;
+            }
+            var progressed = false;
+
+            // Connection-level credit first.
+            while (self.conn_pending_consume_bytes > 0) {
+                const chunk: u32 = @intCast(@min(self.conn_pending_consume_bytes, @as(u64, std.math.maxInt(u31))));
+                _ = engine.send(.{ .consume_data = .{ .stream_id = 0, .bytes = chunk } }) catch |err| switch (err) {
                     error.WouldBlock => return progressed,
-                    error.InvalidState => {
-                        // Stream closed in engine; fall back to connection-level credit.
-                        self.conn_pending_consume_bytes += s.pending_consume_bytes;
-                        s.pending_consume_bytes = 0;
-                        break;
-                    },
                     else => {
-                        s.pending_consume_bytes = 0;
+                        self.conn_pending_consume_bytes = 0;
                         break;
                     },
                 };
-                s.pending_consume_bytes -= chunk;
+                self.conn_pending_consume_bytes -= chunk;
                 progressed = true;
             }
+
+            // Per-stream credit for streams still receiving DATA.
+            for (self.streams.items) |*s| {
+                while (s.pending_consume_bytes > 0) {
+                    const chunk: u32 = @intCast(@min(s.pending_consume_bytes, @as(u64, std.math.maxInt(u31))));
+                    const target_stream: StreamId = if (s.remote_end_stream or s.phase != .receiving_body) 0 else s.id;
+                    _ = engine.send(.{ .consume_data = .{ .stream_id = target_stream, .bytes = chunk } }) catch |err| switch (err) {
+                        error.WouldBlock => return progressed,
+                        error.InvalidState => {
+                            // Stream closed in engine; fall back to connection-level credit.
+                            self.conn_pending_consume_bytes += s.pending_consume_bytes;
+                            s.pending_consume_bytes = 0;
+                            break;
+                        },
+                        else => {
+                            s.pending_consume_bytes = 0;
+                            break;
+                        },
+                    };
+                    s.pending_consume_bytes -= chunk;
+                    progressed = true;
+                }
+            }
+            return progressed;
         }
-        return progressed;
-    }
 
-    fn flushPendingCancels(self: *Session, engine: *Engine) bool {
-        var progressed = false;
-        while (self.pending_cancels.items.len > 0) {
-            const item = self.pending_cancels.items[0];
-            _ = engine.send(.{ .cancel_stream = .{
-                .stream_id = item.stream_id,
-                .error_code = item.error_code,
-            } }) catch |err| switch (err) {
-                error.WouldBlock => break,
-                else => {
-                    _ = self.pending_cancels.orderedRemove(0);
-                    continue;
-                },
-            };
-            _ = self.pending_cancels.orderedRemove(0);
-            progressed = true;
+        fn flushPendingCancels(self: *Self, engine: *EngineType) bool {
+            var progressed = false;
+            while (self.pending_cancels.items.len > 0) {
+                const item = self.pending_cancels.items[0];
+                _ = engine.send(.{ .cancel_stream = .{
+                    .stream_id = item.stream_id,
+                    .error_code = item.error_code,
+                } }) catch |err| switch (err) {
+                    error.WouldBlock => break,
+                    else => {
+                        _ = self.pending_cancels.orderedRemove(0);
+                        continue;
+                    },
+                };
+                _ = self.pending_cancels.orderedRemove(0);
+                progressed = true;
+            }
+            return progressed;
         }
-        return progressed;
-    }
 
-    const StreamPumpOutcome = enum {
-        completed,
-        progressed,
-        blocked_stream_window,
-        blocked_conn_window,
-        blocked_output,
-    };
+        const StreamPumpOutcome = enum {
+            completed,
+            progressed,
+            blocked_stream_window,
+            blocked_conn_window,
+            blocked_output,
+        };
 
-    fn pumpStreamResponse(self: *Session, engine: *Engine, idx: usize) StreamPumpOutcome {
-        const s = &self.streams.items[idx];
-        const resp = &(s.pending_response orelse {
-            self.removeStreamAt(idx);
-            return .completed;
-        });
-        const res = &resp.response;
-        const no_body = message.responseHasNoContent(res.status_code, resp.is_head) or
-            res.status_code == 205 or
-            (res.stream == null and res.body.len == 0);
+        fn pumpStreamResponse(self: *Self, engine: *EngineType, idx: usize) StreamPumpOutcome {
+            const s = &self.streams.items[idx];
+            const resp = &(s.pending_response orelse {
+                self.removeStreamAt(idx);
+                return .completed;
+            });
+            const res = &resp.response;
+            const no_body = message.responseHasNoContent(res.status_code, resp.is_head) or
+                res.status_code == 205 or
+                (res.stream == null and res.body.len == 0);
 
-        // Step A: Send response HEADERS once.
-        if (!resp.headers_sent) {
-            var scratch = std.heap.ArenaAllocator.init(self.allocator);
-            defer scratch.deinit();
-            const al = scratch.allocator();
+            // Step A: Send response HEADERS once.
+            if (!resp.headers_sent) {
+                var scratch = std.heap.ArenaAllocator.init(self.allocator);
+                defer scratch.deinit();
+                const al = scratch.allocator();
 
-            const fields = buildResponseFields(al, res, no_body) catch {
+                const fields = buildResponseFields(al, res, no_body) catch {
+                    self.cancelAndRemoveAt(idx, 0x2); // INTERNAL_ERROR
+                    return .completed;
+                };
+                _ = engine.send(.{ .send_headers = .{
+                    .stream_id = s.id,
+                    .fields = fields,
+                    .end_stream = no_body,
+                } }) catch |err| switch (err) {
+                    error.WouldBlock => return .blocked_output,
+                    else => {
+                        self.removeStreamAt(idx);
+                        return .completed;
+                    },
+                };
+                resp.headers_sent = true;
+                if (no_body) {
+                    self.finishResponseStream(idx);
+                    return .completed;
+                }
+                return .progressed;
+            }
+
+            // Step B: Send buffered body with resumable offset.
+            if (res.stream == null) {
+                const remaining = res.body[resp.body_offset..];
+                if (remaining.len > 0) {
+                    if (self.checkSendWindowBlock(engine, s.id)) |block| return block;
+                }
+                const sent = engine.send(.{ .send_data = .{
+                    .stream_id = s.id,
+                    .data = remaining,
+                    .end_stream = true,
+                } }) catch |err| switch (err) {
+                    error.WouldBlock => return self.checkSendWindowBlock(engine, s.id) orelse .blocked_output,
+                    else => {
+                        self.removeStreamAt(idx);
+                        return .completed;
+                    },
+                };
+                resp.body_offset += sent.accepted_bytes;
+                if (resp.body_offset == res.body.len) {
+                    self.finishResponseStream(idx);
+                    return .completed;
+                }
+                return .progressed;
+            }
+
+            // Step C: Send streamed response (`response.BodyStream`) without ever
+            // pulling another chunk while pending bytes remain.
+            const body_stream = res.stream.?;
+            if (resp.stream_chunk_offset < resp.stream_chunk_len) {
+                if (self.checkSendWindowBlock(engine, s.id)) |block| return block;
+                const pending = resp.stream_chunk_buf.?[resp.stream_chunk_offset..resp.stream_chunk_len];
+                const sent = engine.send(.{ .send_data = .{
+                    .stream_id = s.id,
+                    .data = pending,
+                    .end_stream = false,
+                } }) catch |err| switch (err) {
+                    error.WouldBlock => return self.checkSendWindowBlock(engine, s.id) orelse .blocked_output,
+                    else => {
+                        self.removeStreamAt(idx);
+                        return .completed;
+                    },
+                };
+                resp.stream_chunk_offset += sent.accepted_bytes;
+                return .progressed;
+            }
+
+            if (resp.stream_eof) {
+                _ = engine.send(.{ .send_data = .{
+                    .stream_id = s.id,
+                    .data = &.{},
+                    .end_stream = true,
+                } }) catch |err| switch (err) {
+                    error.WouldBlock => return .blocked_output,
+                    else => {
+                        self.removeStreamAt(idx);
+                        return .completed;
+                    },
+                };
+                self.finishResponseStream(idx);
+                return .completed;
+            }
+
+            // Only pull a new chunk when we have flow-control credit and output space,
+            // so we don't allocate/buffer chunks prematurely for a stalled stream.
+            if (self.checkSendWindowBlock(engine, s.id)) |block| return block;
+            if (comptime !is_http3) {
+                if (engine.output.freeSpace() <= 9) return .blocked_output;
+            }
+
+            if (resp.stream_chunk_buf == null) {
+                const chunk_size = @max(@as(usize, 1), self.config.response_stream_chunk_bytes);
+                if (!self.canReserveMemory(chunk_size)) {
+                    self.cancelAndRemoveAt(idx, 0xb); // ENHANCE_YOUR_CALM
+                    return .completed;
+                }
+                resp.stream_chunk_buf = self.allocator.alloc(u8, chunk_size) catch {
+                    self.cancelAndRemoveAt(idx, 0x2);
+                    return .completed;
+                };
+                s.response_memory_bytes += chunk_size;
+                self.addMemory(chunk_size);
+            }
+
+            const buf = resp.stream_chunk_buf.?;
+            const n = body_stream.read(body_stream.context, buf) catch {
                 self.cancelAndRemoveAt(idx, 0x2); // INTERNAL_ERROR
                 return .completed;
             };
-            _ = engine.send(.{ .send_headers = .{
-                .stream_id = s.id,
-                .fields = fields,
-                .end_stream = no_body,
-            } }) catch |err| switch (err) {
-                error.WouldBlock => return .blocked_output,
-                else => {
-                    self.removeStreamAt(idx);
-                    return .completed;
-                },
-            };
-            resp.headers_sent = true;
-            if (no_body) {
+            if (n == 0) {
+                if (body_stream.length) |expected_len| {
+                    if (resp.stream_total_sent != expected_len) {
+                        self.cancelAndRemoveAt(idx, 0x2);
+                        return .completed;
+                    }
+                }
+                resp.stream_eof = true;
+                _ = engine.send(.{ .send_data = .{
+                    .stream_id = s.id,
+                    .data = &.{},
+                    .end_stream = true,
+                } }) catch |err| switch (err) {
+                    error.WouldBlock => return .blocked_output,
+                    else => {
+                        self.removeStreamAt(idx);
+                        return .completed;
+                    },
+                };
                 self.finishResponseStream(idx);
                 return .completed;
             }
-            return .progressed;
-        }
 
-        // Step B: Send buffered body with resumable offset.
-        if (res.stream == null) {
-            const remaining = res.body[resp.body_offset..];
-            if (remaining.len > 0) {
-                if (self.checkSendWindowBlock(engine, s.id)) |block| return block;
-            }
-            const sent = engine.send(.{ .send_data = .{
-                .stream_id = s.id,
-                .data = remaining,
-                .end_stream = true,
-            } }) catch |err| switch (err) {
-                error.WouldBlock => return self.checkSendWindowBlock(engine, s.id) orelse .blocked_output,
-                else => {
-                    self.removeStreamAt(idx);
+            if (body_stream.length) |expected_len| {
+                if (n > expected_len - resp.stream_total_sent) {
+                    self.cancelAndRemoveAt(idx, 0x2);
                     return .completed;
-                },
-            };
-            resp.body_offset += sent.accepted_bytes;
-            if (resp.body_offset == res.body.len) {
-                self.finishResponseStream(idx);
-                return .completed;
+                }
             }
-            return .progressed;
-        }
+            resp.stream_total_sent += n;
+            resp.stream_chunk_len = n;
+            resp.stream_chunk_offset = 0;
 
-        // Step C: Send streamed response (`response.BodyStream`) without ever
-        // pulling another chunk while pending bytes remain.
-        const body_stream = res.stream.?;
-        if (resp.stream_chunk_offset < resp.stream_chunk_len) {
-            if (self.checkSendWindowBlock(engine, s.id)) |block| return block;
-            const pending = resp.stream_chunk_buf.?[resp.stream_chunk_offset..resp.stream_chunk_len];
             const sent = engine.send(.{ .send_data = .{
                 .stream_id = s.id,
-                .data = pending,
+                .data = buf[0..n],
                 .end_stream = false,
             } }) catch |err| switch (err) {
                 error.WouldBlock => return self.checkSendWindowBlock(engine, s.id) orelse .blocked_output,
@@ -1245,145 +1375,63 @@ pub const Session = struct {
             return .progressed;
         }
 
-        if (resp.stream_eof) {
-            _ = engine.send(.{ .send_data = .{
-                .stream_id = s.id,
-                .data = &.{},
-                .end_stream = true,
-            } }) catch |err| switch (err) {
-                error.WouldBlock => return .blocked_output,
-                else => {
-                    self.removeStreamAt(idx);
-                    return .completed;
-                },
-            };
-            self.finishResponseStream(idx);
-            return .completed;
-        }
-
-        // Only pull a new chunk when we have flow-control credit and output space,
-        // so we don't allocate/buffer chunks prematurely for a stalled stream.
-        if (self.checkSendWindowBlock(engine, s.id)) |block| return block;
-        if (engine.output.freeSpace() <= 9) return .blocked_output;
-
-        if (resp.stream_chunk_buf == null) {
-            const chunk_size = @max(@as(usize, 1), self.config.response_stream_chunk_bytes);
-            if (!self.canReserveMemory(chunk_size)) {
-                self.cancelAndRemoveAt(idx, 0xb); // ENHANCE_YOUR_CALM
-                return .completed;
+        fn checkSendWindowBlock(self: *const Self, engine: *EngineType, stream_id: StreamId) ?StreamPumpOutcome {
+            _ = self;
+            if (comptime is_http3) return null;
+            const conn_win = engine.conn.send_window.available();
+            if (conn_win == 0) return .blocked_conn_window;
+            if (engine.conn.stream_registry) |*registry| {
+                const st = registry.getStream(@intCast(stream_id)) catch return null;
+                if (st.send_window.available() == 0) return .blocked_stream_window;
             }
-            resp.stream_chunk_buf = self.allocator.alloc(u8, chunk_size) catch {
-                self.cancelAndRemoveAt(idx, 0x2);
-                return .completed;
-            };
-            s.response_memory_bytes += chunk_size;
-            self.addMemory(chunk_size);
+            return null;
         }
 
-        const buf = resp.stream_chunk_buf.?;
-        const n = body_stream.read(body_stream.context, buf) catch {
-            self.cancelAndRemoveAt(idx, 0x2); // INTERNAL_ERROR
-            return .completed;
-        };
-        if (n == 0) {
-            if (body_stream.length) |expected_len| {
-                if (resp.stream_total_sent != expected_len) {
-                    self.cancelAndRemoveAt(idx, 0x2);
-                    return .completed;
+        fn finishResponseStream(self: *Self, idx: usize) void {
+            const s = &self.streams.items[idx];
+            const id = s.id;
+            const needs_rst_no_error = !s.remote_end_stream;
+            self.total_completed += 1;
+            self.removeStreamAt(idx);
+            // RFC 9113 §8.1: if we finished sending a response (e.g. 413 rejection)
+            // before receiving the peer's END_STREAM, send RST_STREAM(NO_ERROR).
+            // On HTTP/3 (RFC 9114 §4.1), do NOT reset the send half after queuing
+            // a response; QUIC's receive half is closed independently.
+            if (comptime !is_http3) {
+                if (needs_rst_no_error) {
+                    self.queueCancel(id, 0x0); // NO_ERROR
                 }
             }
-            resp.stream_eof = true;
-            _ = engine.send(.{ .send_data = .{
-                .stream_id = s.id,
-                .data = &.{},
-                .end_stream = true,
-            } }) catch |err| switch (err) {
-                error.WouldBlock => return .blocked_output,
-                else => {
-                    self.removeStreamAt(idx);
-                    return .completed;
-                },
-            };
-            self.finishResponseStream(idx);
-            return .completed;
         }
 
-        if (body_stream.length) |expected_len| {
-            if (n > expected_len - resp.stream_total_sent) {
-                self.cancelAndRemoveAt(idx, 0x2);
-                return .completed;
+        // ========================================================================
+        // Memory & lookup helpers
+        // ========================================================================
+
+        fn findIndex(self: *const Self, stream_id: StreamId) ?usize {
+            for (self.streams.items, 0..) |*s, i| {
+                if (s.id == stream_id) return i;
+            }
+            return null;
+        }
+
+        fn canReserveMemory(self: *const Self, extra: usize) bool {
+            const next = std.math.add(usize, self.memory_used, extra) catch return false;
+            return next <= self.config.max_connection_memory_bytes;
+        }
+
+        fn addMemory(self: *Self, bytes: usize) void {
+            self.memory_used += bytes;
+            if (self.memory_used > self.peak_memory_bytes) {
+                self.peak_memory_bytes = self.memory_used;
             }
         }
-        resp.stream_total_sent += n;
-        resp.stream_chunk_len = n;
-        resp.stream_chunk_offset = 0;
 
-        const sent = engine.send(.{ .send_data = .{
-            .stream_id = s.id,
-            .data = buf[0..n],
-            .end_stream = false,
-        } }) catch |err| switch (err) {
-            error.WouldBlock => return self.checkSendWindowBlock(engine, s.id) orelse .blocked_output,
-            else => {
-                self.removeStreamAt(idx);
-                return .completed;
-            },
-        };
-        resp.stream_chunk_offset += sent.accepted_bytes;
-        return .progressed;
-    }
-
-    fn checkSendWindowBlock(self: *const Session, engine: *Engine, stream_id: StreamId) ?StreamPumpOutcome {
-        _ = self;
-        const conn_win = engine.conn.send_window.available();
-        if (conn_win == 0) return .blocked_conn_window;
-        if (engine.conn.stream_registry) |*registry| {
-            const st = registry.getStream(@intCast(stream_id)) catch return null;
-            if (st.send_window.available() == 0) return .blocked_stream_window;
+        fn subMemory(self: *Self, bytes: usize) void {
+            self.memory_used -|= bytes;
         }
-        return null;
-    }
-
-    fn finishResponseStream(self: *Session, idx: usize) void {
-        const s = &self.streams.items[idx];
-        const id = s.id;
-        const needs_rst_no_error = !s.remote_end_stream;
-        self.total_completed += 1;
-        self.removeStreamAt(idx);
-        // RFC 9113 §8.1: if we finished sending a response (e.g. 413 rejection)
-        // before receiving the peer's END_STREAM, send RST_STREAM(NO_ERROR).
-        if (needs_rst_no_error) {
-            self.queueCancel(id, 0x0); // NO_ERROR
-        }
-    }
-
-    // ========================================================================
-    // Memory & lookup helpers
-    // ========================================================================
-
-    fn findIndex(self: *const Session, stream_id: StreamId) ?usize {
-        for (self.streams.items, 0..) |*s, i| {
-            if (s.id == stream_id) return i;
-        }
-        return null;
-    }
-
-    fn canReserveMemory(self: *const Session, extra: usize) bool {
-        const next = std.math.add(usize, self.memory_used, extra) catch return false;
-        return next <= self.config.max_connection_memory_bytes;
-    }
-
-    fn addMemory(self: *Session, bytes: usize) void {
-        self.memory_used += bytes;
-        if (self.memory_used > self.peak_memory_bytes) {
-            self.peak_memory_bytes = self.memory_used;
-        }
-    }
-
-    fn subMemory(self: *Session, bytes: usize) void {
-        self.memory_used -|= bytes;
-    }
-};
+    };
+}
 
 fn responseMemoryBytes(res: *const zoda.response.Response) usize {
     return res.body.len + res.header_bytes_used + res.content_type.len;
@@ -2349,5 +2397,7 @@ test "M4: streamed response (BodyStream) with blocked writes, late-result cancel
 test {
     _ = driver;
     _ = tls_server;
+    _ = h3_driver;
     _ = @import("dunga_parity_test.zig");
+    _ = @import("dunga_h3_test.zig");
 }
