@@ -73,24 +73,41 @@ const ServerRunner = struct {
         listener: *Io.net.Server,
         app: *const App,
         config: zoda.server.Config,
+        options: zoda_dunga.driver.DriverOptions,
     ) !void {
-        return zoda_dunga.driver.serve(App, allocator, io, listener, app, config);
+        return zoda_dunga.driver.serveWithOptions(App, allocator, io, listener, app, config, options);
     }
 };
 
 pub fn main(init: std.process.Init) !void {
-    var gpa: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
-    defer {
+    const use_debug_alloc = comptime (builtin.mode == .debug or builtin.mode == .safe);
+    var gpa: if (use_debug_alloc) std.heap.DebugAllocator(.{ .thread_safe = true }) else void =
+        if (use_debug_alloc) .init else {};
+    defer if (use_debug_alloc) {
         if (gpa.deinit() != .ok) {
             std.debug.print("error: allocator leak detected during dunga-h2 shutdown\n", .{});
             std.process.exit(1);
         }
-    }
-    const allocator = gpa.allocator();
+    };
+    const allocator = if (use_debug_alloc) gpa.allocator() else std.heap.smp_allocator;
     const io = init.io;
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const port: u16 = if (args.len > 1) try std.fmt.parseInt(u16, args[1], 10) else 8080;
+    var port: u16 = 8080;
+    var max_connections: usize = 128;
+    var max_requests_per_connection: usize = 100;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--max-connections") and i + 1 < args.len) {
+            i += 1;
+            max_connections = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--max-requests-per-connection") and i + 1 < args.len) {
+            i += 1;
+            max_requests_per_connection = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (i == 1) {
+            port = try std.fmt.parseInt(u16, args[i], 10);
+        }
+    }
 
     var app = try App.init(allocator, .{
         .response_allocator = allocator,
@@ -117,14 +134,20 @@ pub fn main(init: std.process.Init) !void {
     try stdout_writer.interface.flush();
 
     var stats: zoda.server.Stats = .{};
+    var h2_stats: zoda_dunga.H2Stats = .{};
     var server_future = try io.concurrent(ServerRunner.run, .{
         allocator,
         io,
         &listener,
         &app,
         zoda.server.Config{
+            .max_connections = max_connections,
+            .max_requests_per_connection = max_requests_per_connection,
             .stats = &stats,
             .shutdown_grace_period = .{ .raw = .fromMilliseconds(500), .clock = .awake },
+        },
+        zoda_dunga.driver.DriverOptions{
+            .h2_stats = &h2_stats,
         },
     });
 
@@ -141,23 +164,43 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    const shutdown_started = Io.Clock.Timestamp.now(io, .awake);
     _ = server_future.cancel(io) catch {};
+    const shutdown_elapsed_ns = shutdown_started.untilNow(io).raw.nanoseconds;
+    const shutdown_ms: u64 = if (shutdown_elapsed_ns < 0) 0 else @intCast(@divTrunc(shutdown_elapsed_ns, std.time.ns_per_ms));
 
     const active = stats.active.load(.acquire);
+    const streams_active = stats.streams_active.load(.acquire);
     const handlers_active = stats.handlers_active.load(.acquire);
     try stdout_writer.interface.print(
-        "shutdown complete: active={d} handlers_active={d} admitted={d} completed={d}\n",
+        "shutdown complete: active={d} handlers_active={d} streams_active={d} streams_peak={d} streams_total={d} admitted={d} rejected={d} completed={d} h2_timeout_hdr={d} h2_timeout_body={d} h2_timeout_write={d} h2_timeout_idle={d} h2_rst_rx={d} h2_rst_tx={d} h2_proto_err={d} h2_q_bp={d} h2_q_peak={d} h2_pending_peak={d} h2_mem_rej={d} shutdown_ms={d}\n",
         .{
             active,
             handlers_active,
+            streams_active,
+            stats.streams_peak.load(.acquire),
+            stats.streams_total.load(.acquire),
             stats.admitted.load(.acquire),
+            stats.rejected.load(.acquire),
             stats.handlers_completed.load(.acquire),
+            h2_stats.timeouts_header.load(.acquire),
+            h2_stats.timeouts_body.load(.acquire),
+            h2_stats.timeouts_write.load(.acquire),
+            h2_stats.timeouts_idle.load(.acquire),
+            h2_stats.stream_resets_received.load(.acquire),
+            h2_stats.stream_resets_sent.load(.acquire),
+            h2_stats.protocol_errors.load(.acquire),
+            h2_stats.output_queue_backpressure.load(.acquire),
+            h2_stats.output_queue_bytes_peak.load(.acquire),
+            h2_stats.pending_responses_peak.load(.acquire),
+            h2_stats.memory_limit_rejections.load(.acquire),
+            shutdown_ms,
         },
     );
     try stdout_writer.interface.flush();
 
-    if (active != 0 or handlers_active != 0) {
-        std.debug.print("error: non-zero active state on shutdown (active={d}, handlers_active={d})\n", .{ active, handlers_active });
+    if (active != 0 or handlers_active != 0 or streams_active != 0) {
+        std.debug.print("error: non-zero active state on shutdown (active={d}, handlers_active={d}, streams_active={d})\n", .{ active, handlers_active, streams_active });
         std.process.exit(1);
     }
 }

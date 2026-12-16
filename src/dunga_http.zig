@@ -21,6 +21,7 @@ pub const TlsConfig = tls_server.TlsConfig;
 pub const CertificateSource = tls_server.CertificateSource;
 pub const ProtocolConfig = tls_server.ProtocolConfig;
 pub const TlsStats = tls_server.TlsStats;
+pub const H2Stats = driver.H2Stats;
 pub const StartupError = tls_server.StartupError;
 
 const Engine = dunga.http2.Engine;
@@ -44,7 +45,7 @@ pub const SessionConfig = struct {
     /// Maximum active streams tracked concurrently on one connection.
     max_concurrent_streams: u32 = 100,
     /// Maximum responses queued/sending concurrently on one connection.
-    max_pending_responses: usize = 64,
+    max_pending_responses: usize = 100,
     /// Aggregate byte budget across active request arenas (headers/bodies/trailers)
     /// and pending responses (buffered bodies/headers + stream chunk buffers).
     max_connection_memory_bytes: usize = 4 * 1024 * 1024,
@@ -160,9 +161,12 @@ pub const Session = struct {
     memory_used: usize = 0,
     peak_memory_bytes: usize = 0,
     pending_response_count: usize = 0,
+    pending_responses_peak: usize = 0,
     total_dispatched: usize = 0,
     total_completed: usize = 0,
     total_reset: usize = 0,
+    resets_sent: usize = 0,
+    memory_limit_rejections: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, config: SessionConfig) Session {
         return .{
@@ -915,6 +919,7 @@ pub const Session = struct {
         var owned = res;
         const resp_bytes = responseMemoryBytes(&owned);
         if (self.pending_response_count >= self.config.max_pending_responses or !self.canReserveMemory(resp_bytes)) {
+            self.memory_limit_rejections += 1;
             owned.deinit();
             self.queueCancel(stream_id, 0xb); // ENHANCE_YOUR_CALM
             return;
@@ -936,6 +941,9 @@ pub const Session = struct {
         };
         self.recordStreamOpened();
         self.pending_response_count += 1;
+        if (self.pending_response_count > self.pending_responses_peak) {
+            self.pending_responses_peak = self.pending_response_count;
+        }
         self.addMemory(resp_bytes);
     }
 
@@ -983,6 +991,7 @@ pub const Session = struct {
         var owned = res;
         const resp_bytes = responseMemoryBytes(&owned);
         if (self.pending_response_count >= self.config.max_pending_responses or !self.canReserveMemory(resp_bytes)) {
+            self.memory_limit_rejections += 1;
             owned.deinit();
             self.cancelAndRemoveAt(idx, 0xb); // ENHANCE_YOUR_CALM
             return;
@@ -995,6 +1004,9 @@ pub const Session = struct {
         };
         s.response_memory_bytes = resp_bytes;
         self.pending_response_count += 1;
+        if (self.pending_response_count > self.pending_responses_peak) {
+            self.pending_responses_peak = self.pending_response_count;
+        }
         self.addMemory(resp_bytes);
     }
 
@@ -1066,6 +1078,7 @@ pub const Session = struct {
         for (self.pending_cancels.items) |c| {
             if (c.stream_id == stream_id) return;
         }
+        self.resets_sent += 1;
         self.pending_cancels.append(self.allocator, .{
             .stream_id = stream_id,
             .error_code = error_code,

@@ -255,6 +255,7 @@ pub fn serve(
             stream.close(io);
             continue;
         }
+        driver.setTcpNoDelay(stream.socket.handle);
 
         const connection = allocator.create(Connection) catch |err| {
             _ = active.fetchSub(1, .acq_rel);
@@ -492,7 +493,10 @@ const TlsStreamIo = struct {
 
     pub fn hasBufferedRead(self: *const TlsStreamIo) bool {
         if (self.tls_reader.interface.bufferedLen() > 0) return true;
-        return !self.read_needs_socket and self.transport_io.reader.bufferedLen() > 0;
+        // Until a non-blocking read hits EAGAIN (setting `read_needs_socket`),
+        // decrypted plaintext may still be buffered inside the TLS engine
+        // (e.g., remainder of a 16 KiB TLS record) or `transport_io.reader`.
+        return !self.read_needs_socket;
     }
 
     pub fn onPollReadable(self: *TlsStreamIo) void {

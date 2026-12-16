@@ -26,6 +26,23 @@ const posix = std.posix;
 const server = zoda.server;
 const Engine = dunga.http2.Engine;
 
+/// Optional atomic counters for observing HTTP/2 timeouts, resets, protocol
+/// errors, and queue pressure on a canary or production listener.
+/// Strictly numeric counters only — never logs headers, paths, or bodies.
+pub const H2Stats = struct {
+    timeouts_header: std.atomic.Value(usize) = .init(0),
+    timeouts_body: std.atomic.Value(usize) = .init(0),
+    timeouts_write: std.atomic.Value(usize) = .init(0),
+    timeouts_idle: std.atomic.Value(usize) = .init(0),
+    stream_resets_received: std.atomic.Value(usize) = .init(0),
+    stream_resets_sent: std.atomic.Value(usize) = .init(0),
+    protocol_errors: std.atomic.Value(usize) = .init(0),
+    output_queue_backpressure: std.atomic.Value(usize) = .init(0),
+    output_queue_bytes_peak: std.atomic.Value(usize) = .init(0),
+    pending_responses_peak: std.atomic.Value(usize) = .init(0),
+    memory_limit_rejections: std.atomic.Value(usize) = .init(0),
+};
+
 /// Tuning knobs for the socket driver. Defaults match normal buffered I/O;
 /// tests override chunk and queue sizes to exercise partial reads/writes and
 /// output backpressure deterministically over loopback TCP.
@@ -35,10 +52,20 @@ pub const DriverOptions = struct {
     max_output_queue_bytes: usize = 64 * 1024,
     max_concurrent_streams: u32 = 100,
     max_concurrent_handlers: usize = 8,
-    max_pending_responses: usize = 64,
+    max_pending_responses: usize = 100,
     max_connection_memory_bytes: usize = 4 * 1024 * 1024,
     response_stream_chunk_bytes: usize = 16 * 1024,
+    /// Optional caller-owned HTTP/2 observability counters (timeouts, resets,
+    /// protocol errors, and queue pressure). Null disables recording.
+    h2_stats: ?*H2Stats = null,
 };
+
+/// Disables Nagle's algorithm on accepted TCP sockets so multi-frame HTTP/2
+/// responses (HEADERS followed by DATA) do not incur a 40ms delayed-ACK stall.
+pub fn setTcpNoDelay(fd: posix.fd_t) void {
+    const one: i32 = 1;
+    posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+}
 
 /// Accepts prior-knowledge HTTP/2 (h2c) connections on a loopback listener
 /// until the listener is closed or this task is canceled.
@@ -143,6 +170,7 @@ pub fn serveWithOptions(
             stream.close(io);
             continue;
         }
+        setTcpNoDelay(stream.socket.handle);
 
         const connection = allocator.create(Connection) catch |err| {
             _ = active.fetchSub(1, .acq_rel);
@@ -568,11 +596,22 @@ pub fn serveH2Stream(
     const idle_timeout_ns = durationToNs(config.keep_alive_idle_timeout);
     const write_timeout_ns = durationToNs(config.write_timeout);
 
+    const engine_stream_history: u32 = 4096;
+    const graceful_history_limit: usize = if (engine_stream_history > options.max_concurrent_streams)
+        engine_stream_history - options.max_concurrent_streams
+    else
+        engine_stream_history;
+    const effective_max_requests: usize = if (config.max_requests_per_connection > 0)
+        @min(config.max_requests_per_connection, graceful_history_limit)
+    else
+        graceful_history_limit;
+
     var engine = try Engine.init(allocator, .{
         .role = .server,
         .clock = mono.clock(),
         .limits = .{
             .max_concurrent_streams = options.max_concurrent_streams,
+            .max_stream_history = engine_stream_history,
             .max_header_list_bytes = @intCast(@max(@as(usize, 1), @min(config.request_limits.header_bytes, std.math.maxInt(u32)))),
             .max_output_queue_bytes = options.max_output_queue_bytes,
             .handshake_timeout_ns = header_timeout_ns,
@@ -594,7 +633,14 @@ pub fn serveH2Stream(
         .response_stream_chunk_bytes = options.response_stream_chunk_bytes,
         .stats = stats,
     });
-    defer session.deinit();
+    defer {
+        if (options.h2_stats) |hs| {
+            if (session.resets_sent > 0) _ = hs.stream_resets_sent.fetchAdd(session.resets_sent, .monotonic);
+            if (session.memory_limit_rejections > 0) _ = hs.memory_limit_rejections.fetchAdd(session.memory_limit_rejections, .monotonic);
+            if (session.pending_responses_peak > 0) _ = hs.pending_responses_peak.fetchMax(session.pending_responses_peak, .monotonic);
+        }
+        session.deinit();
+    }
 
     var completions = try CompletionQueue.init();
     defer completions.deinit(allocator);
@@ -717,7 +763,7 @@ pub fn serveH2Stream(
             if (pump.made_progress) made_progress = true;
             if (pump.completed_streams > 0) {
                 requests_handled += pump.completed_streams;
-                if (config.max_requests_per_connection > 0 and requests_handled >= config.max_requests_per_connection and !goaway_sent) {
+                if (effective_max_requests > 0 and requests_handled >= effective_max_requests and !goaway_sent) {
                     _ = engine.send(.{ .goaway = .{
                         .last_stream_id = last_peer_stream_id,
                         .error_code = 0,
@@ -733,6 +779,10 @@ pub fn serveH2Stream(
         // 3. Pull pending engine output into out_buf and flush non-blocking.
         if (fillOutBuf(&engine, &out_buf, &out_start, &out_end, options.max_write_chunk)) {
             made_progress = true;
+        }
+        if (options.h2_stats) |hs| {
+            const queued = out_end - out_start;
+            if (queued > 0) _ = hs.output_queue_bytes_peak.fetchMax(queued, .monotonic);
         }
 
         var write_blocked = false;
@@ -764,6 +814,7 @@ pub fn serveH2Stream(
                 },
                 .would_block => {
                     write_blocked = true;
+                    if (options.h2_stats) |hs| _ = hs.output_queue_backpressure.fetchAdd(1, .monotonic);
                 },
                 .closed => return,
             }
@@ -777,6 +828,7 @@ pub fn serveH2Stream(
                 },
                 .would_block => {
                     write_blocked = true;
+                    if (options.h2_stats) |hs| _ = hs.output_queue_backpressure.fetchAdd(1, .monotonic);
                 },
                 .closed => return,
             }
@@ -795,6 +847,7 @@ pub fn serveH2Stream(
             const res = engine.receive(in_buf[in_start..in_end]) catch {
                 // Dunga queues GOAWAY on connection-level protocol errors and marks
                 // the engine closed; flush that output before closing.
+                if (options.h2_stats) |hs| _ = hs.protocol_errors.fetchAdd(1, .monotonic);
                 closing = true;
                 continue;
             };
@@ -827,7 +880,11 @@ pub fn serveH2Stream(
                         null;
                     session.onEvent(&engine, event, body_deadline);
                 },
-                .data, .stream_reset => {
+                .data => {
+                    session.onEvent(&engine, event, null);
+                },
+                .stream_reset => {
+                    if (options.h2_stats) |hs| _ = hs.stream_resets_received.fetchAdd(1, .monotonic);
                     session.onEvent(&engine, event, null);
                 },
                 .goaway => {},
@@ -943,14 +1000,19 @@ pub fn serveH2Stream(
         // 9. Evaluate deadlines before blocking in poll().
         const now = mono.now();
         if (write_deadline_ns) |wd| {
-            if (now >= wd) return;
+            if (now >= wd) {
+                if (options.h2_stats) |hs| _ = hs.timeouts_write.fetchAdd(1, .monotonic);
+                return;
+            }
         }
         if (!closing) {
             if (session.expireBodyDeadlines(now)) {
+                if (options.h2_stats) |hs| _ = hs.timeouts_body.fetchAdd(1, .monotonic);
                 continue;
             }
             if (header_deadline_ns) |hd| {
                 if (now >= hd) {
+                    if (options.h2_stats) |hs| _ = hs.timeouts_header.fetchAdd(1, .monotonic);
                     _ = engine.send(.{ .goaway = .{
                         .last_stream_id = last_peer_stream_id,
                         .error_code = 0,
@@ -962,6 +1024,7 @@ pub fn serveH2Stream(
             }
             if (idle_deadline_ns) |id| {
                 if (now >= id) {
+                    if (options.h2_stats) |hs| _ = hs.timeouts_idle.fetchAdd(1, .monotonic);
                     _ = engine.send(.{ .goaway = .{
                         .last_stream_id = last_peer_stream_id,
                         .error_code = 0,
@@ -973,6 +1036,7 @@ pub fn serveH2Stream(
             }
             if (engine.nextDeadline()) |ed| {
                 if (now >= ed) {
+                    if (options.h2_stats) |hs| _ = hs.timeouts_header.fetchAdd(1, .monotonic);
                     _ = engine.onTimeout(now) catch return;
                     continue;
                 }

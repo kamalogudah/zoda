@@ -170,6 +170,44 @@ pub fn build(b: *std.Build) void {
         tls_smoke_cmd.has_side_effects = true;
         if (verify_pin_step) |vs| tls_smoke_cmd.step.dependOn(vs);
         dunga_tls_smoke_step.dependOn(&tls_smoke_cmd.step);
+
+        const dunga_h2spec_step = b.step(
+            "test-dunga-h2spec",
+            "Run h2spec --strict conformance tests against both dunga-h2 (h2c) and dunga-tls (TLS h2)",
+        );
+        const h2spec_cmd = b.addSystemCommand(&.{ "bash", "scripts/h2spec_dunga.sh" });
+        h2spec_cmd.setCwd(b.path("."));
+        h2spec_cmd.addArtifactArg(dunga_h2_exe);
+        h2spec_cmd.addArtifactArg(dunga_tls_exe);
+        h2spec_cmd.addArg(b.pathJoin(&.{ path, "src/tls/testdata/server.pem" }));
+        h2spec_cmd.addArg(b.pathJoin(&.{ path, "src/tls/testdata/server-key.pem" }));
+        h2spec_cmd.has_side_effects = true;
+        if (verify_pin_step) |vs| h2spec_cmd.step.dependOn(vs);
+        dunga_h2spec_step.dependOn(&h2spec_cmd.step);
+
+        const dunga_canary_zoda_exe = b.addExecutable(.{
+            .name = "zoda-rollback-target",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/main.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "zoda", .module = mod }},
+            }),
+        });
+        const dunga_canary_step = b.step(
+            "test-dunga-canary",
+            "Run canary observability (zero sensitive logging) and HTTP/1.x rollback verification",
+        );
+        const canary_cmd = b.addSystemCommand(&.{ "bash", "scripts/canary_rollback_dunga.sh" });
+        canary_cmd.setCwd(b.path("."));
+        canary_cmd.addArtifactArg(dunga_tls_exe);
+        canary_cmd.addArtifactArg(dunga_canary_zoda_exe);
+        canary_cmd.addArg(b.pathJoin(&.{ path, "src/tls/testdata/ca.pem" }));
+        canary_cmd.addArg(b.pathJoin(&.{ path, "src/tls/testdata/server.pem" }));
+        canary_cmd.addArg(b.pathJoin(&.{ path, "src/tls/testdata/server-key.pem" }));
+        canary_cmd.has_side_effects = true;
+        if (verify_pin_step) |vs| canary_cmd.step.dependOn(vs);
+        dunga_canary_step.dependOn(&canary_cmd.step);
     }
 
     // Here we define an executable. An executable needs to have a root module
