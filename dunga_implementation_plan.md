@@ -131,7 +131,7 @@ nghttp -nv http://127.0.0.1:8080/missing
 - [x] Record throughput, p50/p95/p99 latency, CPU, peak memory, errors, resets, active streams and shutdown time. Repeat runs and report variation. Agree on workload budgets before collecting release results.
 - [x] Canary on an explicitly enabled listener. Track negotiated protocols, timeouts, queue pressure and fallback counts. Avoid logging sensitive headers and bodies.
 
-**Exit gate** — No unexplained conformance failures, lost or duplicated requests, unbounded growth or cleanup leaks. Meet the agreed budgets during sustained load and demonstrate a rollback. Publish the run commands and measurements. (Note: multiplexed `h2load -c4 -m8` load findings are recorded in [ADR-0004](adr_0004_dunga_default_engine.md) §3.1 and factored into retaining opt-in status.)
+**Exit gate** — No unexplained conformance failures, lost or duplicated requests, unbounded growth or cleanup leaks. Meet the agreed budgets during sustained load and demonstrate a rollback. Publish the run commands and measurements. (All matched TLS 1.3 `h2load` profiles passed `BUDGET_STATUS=PASSED`; see [ADR-0004](adr_0004_dunga_default_engine.md) §3.1.)
 
 ### 8. HTTP/3 and QUIC · P2, depends on stable HTTP/2 parity · complete (#128, `b892207`, independent gate)
 

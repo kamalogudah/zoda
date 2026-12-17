@@ -36,7 +36,7 @@ All evidence below was verified on `x86_64-linux-gnu` (Ubuntu 24.04, Linux `7.0.
 | **M4** Bodies & Multiplexing | #124 (`1226fbd`) | Per-stream state, POST/PUT/PATCH bodies, `transport.bodyLimitFor`, `BodyStreamHook`/`BodySink`, `on_body_too_large`, allowlisted trailers, bounded scheduling, resumable output with separate connection/stream flow-control credit, interleaved stream isolation, single-dispatch guarantee. | **Passed** |
 | **M5** TLS & ALPN | #125 (`7ff6f36`) | `zoda_dunga.serve` (`src/dunga_tls_server.zig`) over lazy `ztls` v0.3.0 (AWS-LC). TLS 1.3 default (TLS 1.2 ECDHE+AEAD opt-in; TLS 1.0/1.1 rejected at startup). Negotiated `h2` → Dunga, explicit `http/1.1` → Zoda HTTP/1.x, absent ALPN fail-closed by default, unsupported ALPN rejected with `no_application_protocol`. Verified via `zig build test-dunga-tls-smoke` (`examples/dunga_tls.zig`). | **Passed** |
 | **M6** Parity & Stats | #126 (`1a81876`) | `src/dunga_parity_test.zig` verifies HTTP/1.1 vs HTTP/2 parity across routing, query duplicates, host authorization, default headers, middleware order, sessions, repeated `Set-Cookie`, BearerToken, CSRF, `route_table`, redirects, status/error handlers, 404, multipart, `BodySink`, `Response.streamBody`, HEAD/204/205/304, cleanup. Deadlines mapped to connection/stream scope; `server.Stats` separates TCP connections from `streams_*`. Intentional differences recorded in `SUPPORTED_API.md`. | **Passed** |
-| **M7** Interop, Load, Canary | #127 (`42276df`) | **Interop:** `zig build test-dunga-h2spec` (`h2spec v2.6.0 --strict`) passed **147/147** on `dunga-h2` (`h2c`) and **147/147** on `dunga-tls` (TLS `h2`, `--allow-tls12`), 0 skipped, 0 failed, clean shutdown (`active=0 handlers_active=0 streams_active=0`).<br>**Canary & rollback:** `zig build test-dunga-canary` verified `h2`, `http/1.1` fallback, absent-ALPN fail-closed rejection, zero sensitive headers/bodies in logs, clean `GOAWAY` drain, and rollback to `zoda serve` (`HTTP/1.1 200 OK`).<br>**Load (`h2load`):** See §3.1 below — `tls13_h2_c32_m1` passed budgets; multiplexed `tls13_h2_c4_m8` failed the M7 budget (`BUDGET_STATUS=FAILED`). | **Partial** (interop & canary passed; multiplexed load below budget) |
+| **M7** Interop, Load, Canary | #127 (`42276df`) | **Interop:** `zig build test-dunga-h2spec` (`h2spec v2.6.0 --strict`) passed **147/147** on `dunga-h2` (`h2c`) and **147/147** on `dunga-tls` (TLS `h2`, `--allow-tls12`), 0 skipped, 0 failed, clean shutdown (`active=0 handlers_active=0 streams_active=0`).<br>**Canary & rollback:** `zig build test-dunga-canary` verified `h2`, `http/1.1` fallback, absent-ALPN fail-closed rejection, zero sensitive headers/bodies in logs, clean `GOAWAY` drain, and rollback to `zoda serve` (`HTTP/1.1 200 OK`).<br>**Load (`h2load`):** See §3.1 below — all three profiles (`tls13_h1_c32_m1`, `tls13_h2_c32_m1`, and multiplexed `tls13_h2_c4_m8`) passed (`BUDGET_STATUS=PASSED`) with zero errors and zero resets. | **Passed** |
 
 *Note on M8 (#128, `b892207`):* Opt-in HTTP/3 over QUIC/UDP (`zoda_dunga.serveHttp3`, `examples/dunga_h3.zig`) passed in-process parity/loss tests (`src/dunga_h3_test.zig`) and `zig build test-dunga-h3-smoke` (`curl 8.23.0 --http3-only`), and remains evaluated on an independent readiness gate.
 
@@ -46,24 +46,24 @@ Run on 2026-12-17 with `dunga-tls` built in `ReleaseFast`, server pinned to CPUs
 
 | Mode | Throughput (min / med / max req/s) | p50 / p95 / p99 (ms) | Median CPU (s) | Peak RSS (MiB) | Fails | Resets / Proto Errs | Max Shutdown (ms) | Budget |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `tls13_h1_c32_m1` (`--h1 -t4 -c32 -m1`) | 29,740.2 / **33,601.0** / 33,854.6 | 0.875 / 1.469 / 2.797 | 16.68 | 15.86 | 0 | 0 | 0 | Pass |
-| `tls13_h2_c32_m1` (`--alpn-list=h2 -t4 -c32 -m1`) | 11,315.6 / **11,427.4** / 11,578.4 | 1.804 / 6.838 / 9.867 | 18.09 | 36.89 | 0 | 0 | 0 | Pass |
-| `tls13_h2_c4_m8` (`--alpn-list=h2 -t4 -c4 -m8`) | 3,197.4 / **3,197.8** / 3,198.2 | 1.386 / 3.084 / 4.512 | 2.81 | 16.20 | 166 | 9 | 0 | **Fail** |
+| `tls13_h1_c32_m1` (`--h1 -t4 -c32 -m1`) | 25,031.6 / **25,058.0** / 26,047.6 | 1.117 / 2.029 / 4.189 | 16.07 | 15.97 | 0 | 0 | 0 | Pass |
+| `tls13_h2_c32_m1` (`--alpn-list=h2 -t4 -c32 -m1`) | 9,249.6 / **9,863.2** / 9,945.0 | 2.154 / 7.611 / 11.118 | 18.00 | 34.26 | 0 | 0 | 0 | Pass |
+| `tls13_h2_c4_m8` (`--alpn-list=h2 -t4 -c4 -m8`) | 10,671.2 / **11,481.0** / 11,485.6 | 2.487 / 4.926 / 6.578 | 17.28 | 20.52 | 0 | 0 | 0 | Pass |
 
-Findings from this measurement:
+Findings from this measurement (`BUDGET_STATUS=PASSED`):
 
-- Single-stream-per-connection HTTP/2 (`tls13_h2_c32_m1`) completed all ~171k requests across 3 rounds with zero errors, zero resets, and zero leaks, meeting the M7 budget (≥5,000 req/s, p99 ≤50 ms, RSS ≤64 MiB, shutdown ≤500 ms), at roughly one-third the throughput and 2.3x the RSS of HTTP/1.1 over the same TLS 1.3 listener.
-- Multiplexed HTTP/2 (`tls13_h2_c4_m8`) hit ~3,198 req/s (below the 5,000 req/s budget) and recorded 27–29 client errors and 2–4 `RST_STREAM` frames per 5 s round (`BUDGET_STATUS=FAILED`), while still draining cleanly to `active=0 streams_active=0`. Investigating and eliminating this multiplexed-load bottleneck/reset behavior is required before promoting HTTP/2 to default.
+- Both HTTP/2 profiles met every M7 budget (≥5,000 req/s, p99 ≤50 ms, peak RSS ≤64 MiB, shutdown ≤500 ms, 0 fails, 0 resets, 0 active connections/streams on exit).
+- Multiplexed HTTP/2 (`tls13_h2_c4_m8`) sustained **11,481.0 req/s** median (p99 `6.578 ms`, peak RSS `20.52 MiB`), outperforming single-stream-per-connection HTTP/2 (`9,863.2 req/s`, peak RSS `34.26 MiB`) with zero errors and zero `RST_STREAM`s once `src/dunga_h2_driver.zig` auto-sized Dunga's `max_stream_history` from `config.max_requests_per_connection + max_concurrent_streams` instead of truncating connections to 3,996 streams.
+- On matched single-response TLS 1.3 workloads, HTTP/1.1 (`25,058.0 req/s`, `15.97 MiB` RSS) remains ~2.2x faster than multiplexed HTTP/2.
 
 ## 4. Rationale for Retaining Opt-In Status
 
-Five factors independently support keeping `zoda.server.serve` (HTTP/1.x) as the default:
+Four factors independently support keeping `zoda.server.serve` (HTTP/1.x) as the default:
 
 1. **Dependency availability and supply-chain boundary:** `kamalogudah/dunga` is currently a private repository integrated via `-Ddunga-path=<path>` rather than a publicly fetchable `build.zig.zon` dependency with a verified package hash. Making Dunga the default would break unauthenticated clean checkouts, downstream `zig fetch` users, and untrusted fork PR CI (where `DUNGA_READ_TOKEN` is intentionally withheld).
 2. **Zero-dependency pure-Zig default:** Default Zoda compiles in pure Zig with no C/C++ build step. Enabling Dunga pulls in `ztls` v0.3.0 and compiles AWS-LC (`libcrypto` + `libssl`). Many deployments terminate TLS and HTTP/2 at a reverse proxy (Nginx, Caddy, Envoy, cloud load balancer) and specifically want a small, zero-dependency HTTP/1.1 backend.
 3. **Operational TLS prerequisites:** Production HTTP/2 requires TLS certificates, private key management, rotation, and ALPN negotiation (`zoda_dunga.serve`). Replacing the cleartext `zoda.server.serve` default would be a breaking API and deployment contract change.
-4. **Measured multiplexed-load gap (§3.1):** Under `h2load -t4 -c4 -m8`, multiplexed HTTP/2 failed the agreed M7 load budget (`3,197.8 req/s`, client errors and `RST_STREAM`s), whereas HTTP/1.1 over the same TLS 1.3 listener sustained `33,601.0 req/s` with zero errors.
-5. **Operator soak maturity:** Only automated loopback canary/rollback verification (`scripts/canary_rollback_dunga.sh`) has been executed so far; no sustained staging or production soak with real internet clients has been completed yet.
+4. **Operator soak maturity:** Only automated loopback canary/rollback verification (`scripts/canary_rollback_dunga.sh`) and loopback load benchmarks have been executed so far; no sustained staging or production soak with real internet clients has been completed yet.
 
 ## 5. Supported Revisions, Fallback Policy, and Rollback
 
@@ -101,9 +101,8 @@ The full operator runbook is published in [`DUNGA.md`](DUNGA.md#operational-roll
 A future versioned-release ADR may reconsider changing the default listener only when all of the following are met:
 
 1. **Public package distribution:** `kamalogudah/dunga` is publicly fetchable via a verified `build.zig.zon` package hash so clean checkouts, `zig fetch` consumers, and fork PR CI work without private credentials.
-2. **Multiplexed load budget:** `scripts/bench_dunga_h2.sh` passes `BUDGET_STATUS=PASSED` across all profiles (`tls13_h1_c32_m1`, `tls13_h2_c32_m1`, and `tls13_h2_c4_m8`) with zero client errors and zero unexpected resets across repeated rounds.
-3. **Production/staging soak:** Sustained canary operation on real client traffic with documented latency, memory, reset, and fallback telemetry.
-4. **Versioned API & build-profile plan:** A clear migration path for applications that still require a zero-dependency cleartext HTTP/1.x backend behind a reverse proxy.
+2. **Production/staging soak:** Sustained canary operation on real client traffic with documented latency, memory, reset, and fallback telemetry.
+3. **Versioned API & build-profile plan:** A clear migration path for applications that still require a zero-dependency cleartext HTTP/1.x backend behind a reverse proxy.
 
 ## 7. Consequences
 

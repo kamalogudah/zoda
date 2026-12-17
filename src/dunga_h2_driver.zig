@@ -51,6 +51,11 @@ pub const DriverOptions = struct {
     max_write_chunk: usize = 8192,
     max_output_queue_bytes: usize = 64 * 1024,
     max_concurrent_streams: u32 = 100,
+    /// Optional explicit bound on Dunga's retained stream history per connection.
+    /// When null, auto-sizes from `config.max_requests_per_connection + max_concurrent_streams`
+    /// (clamped to `[4096, 1_048_576]`) so high request-per-connection limits are not
+    /// prematurely truncated to 3,996 streams.
+    max_stream_history: ?u32 = null,
     max_concurrent_handlers: usize = 8,
     max_pending_responses: usize = 100,
     max_connection_memory_bytes: usize = 4 * 1024 * 1024,
@@ -572,6 +577,35 @@ fn serveConnection(
     );
 }
 
+const StreamLimits = struct {
+    engine_stream_history: u32,
+    effective_max_requests: usize,
+};
+
+fn resolveStreamLimits(max_requests_per_connection: usize, options: DriverOptions) StreamLimits {
+    const default_stream_history_floor: u32 = 4096;
+    const default_stream_history_cap: u32 = 1_048_576;
+    const engine_stream_history: u32 = if (options.max_stream_history) |explicit|
+        @max(explicit, 1)
+    else if (max_requests_per_connection > 0) blk: {
+        const needed = max_requests_per_connection +| @as(usize, options.max_concurrent_streams);
+        const clamped = @min(@max(needed, @as(usize, default_stream_history_floor)), @as(usize, default_stream_history_cap));
+        break :blk @intCast(clamped);
+    } else default_stream_history_floor;
+    const graceful_history_limit: usize = if (engine_stream_history > options.max_concurrent_streams)
+        engine_stream_history - options.max_concurrent_streams
+    else
+        engine_stream_history;
+    const effective_max_requests: usize = if (max_requests_per_connection > 0)
+        @min(max_requests_per_connection, graceful_history_limit)
+    else
+        graceful_history_limit;
+    return .{
+        .engine_stream_history = engine_stream_history,
+        .effective_max_requests = effective_max_requests,
+    };
+}
+
 /// Drives one HTTP/2 connection over `stream_io` (either raw TCP for h2c or a
 /// TLS stream adapter for negotiated `h2`). Owns the Dunga `http2.Engine`,
 /// `bridge.Session`, bounded concurrent handler pool, and flow-control/deadline
@@ -596,15 +630,9 @@ pub fn serveH2Stream(
     const idle_timeout_ns = durationToNs(config.keep_alive_idle_timeout);
     const write_timeout_ns = durationToNs(config.write_timeout);
 
-    const engine_stream_history: u32 = 4096;
-    const graceful_history_limit: usize = if (engine_stream_history > options.max_concurrent_streams)
-        engine_stream_history - options.max_concurrent_streams
-    else
-        engine_stream_history;
-    const effective_max_requests: usize = if (config.max_requests_per_connection > 0)
-        @min(config.max_requests_per_connection, graceful_history_limit)
-    else
-        graceful_history_limit;
+    const stream_limits = resolveStreamLimits(config.max_requests_per_connection, options);
+    const engine_stream_history = stream_limits.engine_stream_history;
+    const effective_max_requests = stream_limits.effective_max_requests;
 
     var engine = try Engine.init(allocator, .{
         .role = .server,
@@ -767,10 +795,18 @@ pub fn serveH2Stream(
                     _ = engine.send(.{ .goaway = .{
                         .last_stream_id = last_peer_stream_id,
                         .error_code = 0,
-                    } }) catch {};
-                    goaway_sent = true;
-                    if (session.activeStreamCount() == 0 and in_flight_handlers == 0) {
-                        closing = true;
+                    } }) catch |err| switch (err) {
+                        error.WouldBlock => {},
+                        else => {
+                            goaway_sent = true;
+                            closing = true;
+                        },
+                    };
+                    if (engine.state() == .draining) {
+                        goaway_sent = true;
+                        if (session.activeStreamCount() == 0 and in_flight_handlers == 0) {
+                            closing = true;
+                        }
                     }
                 }
             }
@@ -2092,4 +2128,28 @@ test "M4 live TCP: multiplexed interleaved DATA, mid-body reset, slow reader, an
     _ = server_future.cancel(io) catch {};
     try testing.expectEqual(@as(usize, 0), stats.active.load(.acquire));
     try testing.expectEqual(@as(usize, 0), stats.handlers_active.load(.acquire));
+}
+
+test "resolveStreamLimits honors high max_requests_per_connection without premature 3996 truncation" {
+    const default_opts: DriverOptions = .{};
+
+    const standard = resolveStreamLimits(100, default_opts);
+    try testing.expectEqual(@as(u32, 4096), standard.engine_stream_history);
+    try testing.expectEqual(@as(usize, 100), standard.effective_max_requests);
+
+    const bench = resolveStreamLimits(1_000_000, default_opts);
+    try testing.expectEqual(@as(u32, 1_000_100), bench.engine_stream_history);
+    try testing.expectEqual(@as(usize, 1_000_000), bench.effective_max_requests);
+
+    const capped = resolveStreamLimits(std.math.maxInt(usize), default_opts);
+    try testing.expectEqual(@as(u32, 1_048_576), capped.engine_stream_history);
+    try testing.expectEqual(@as(usize, 1_048_476), capped.effective_max_requests);
+
+    const zero = resolveStreamLimits(0, default_opts);
+    try testing.expectEqual(@as(u32, 4096), zero.engine_stream_history);
+    try testing.expectEqual(@as(usize, 3996), zero.effective_max_requests);
+
+    const explicit = resolveStreamLimits(1_000_000, .{ .max_stream_history = 512 });
+    try testing.expectEqual(@as(u32, 512), explicit.engine_stream_history);
+    try testing.expectEqual(@as(usize, 412), explicit.effective_max_requests);
 }
