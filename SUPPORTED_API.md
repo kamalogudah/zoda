@@ -7,13 +7,13 @@ compiled in `zig build test` and separately with `zig build test-examples`.
 
 ## Toolchain and commands
 
-The exact compiler is **Zig 0.16.0**; the primary target is
+The exact compiler is **Zig 0.17.1**; the primary target is
 **x86_64-linux-gnu**. The socket server and static confinement use Linux APIs;
 other targets are best effort. See [PLATFORM.md](PLATFORM.md) for installation
 and host details.
 
 ```sh
-zig version                                      # must print 0.16.0
+zig version                                      # must print 0.17.1
 zig fmt --check build.zig src examples
 zig build
 zig build test                                  # includes examples/contract.zig
@@ -368,20 +368,26 @@ HTTP/2, native TLS, automatic 405/`Allow`, HEAD-to-GET
 fallback, named captures, a route DSL, runtime template loading, directory
 listing, and index-file lookup are unsupported in the default build. HTTP/2 and
 TLS can terminate at a reverse proxy that forwards HTTP/1.1, or use the
-experimental opt-in `zoda_dunga` module (see below). Response bodies can be
+opt-in `zoda_dunga` module (see below and [ADR-0004](adr_0004_dunga_default_engine.md)). Response bodies can be
 streamed with `Response.streamBody` ([ADR-0003](adr_0003_response_streaming.md));
-`static.zig` does not use it and there is no `Range` support. Changing the
-default transport requires a later release decision ([Dunga integration plan](dunga_implementation_plan.md)).
+`static.zig` does not use it and there is no `Range` support. Per
+[ADR-0004](adr_0004_dunga_default_engine.md), `zoda.server.serve` (HTTP/1.x)
+remains the default listener; changing the default requires a future versioned
+release ADR once the reopening criteria in ADR-0004 §6 are met.
 These gates and other conditional follow-ups are in
 [the roadmap](zoda_plan.md#6-verification-and-remaining-decisions).
 
-## Experimental HTTP/2 (Dunga) parity and intentional protocol differences
+## Opt-in HTTP/2 (Dunga) parity and intentional protocol differences
 
-The optional `zoda_dunga` module (built with `-Ddunga-path=<path>`) provides
-opt-in TLS/ALPN (`zoda_dunga.serve`, supporting negotiated `h2` and explicit
-`http/1.1` fallback) and a loopback-only prior-knowledge h2c driver
-(`zoda_dunga.driver.serve`). The default `zoda.server.serve` HTTP/1.x listener
-and default builds remain unchanged and have no Dunga or TLS dependencies.
+Per [ADR-0004](adr_0004_dunga_default_engine.md), the optional `zoda_dunga`
+module (built with `-Ddunga-path=<path>` against pinned Dunga
+`4b14cc8c8abc2128959efb3a9c9f8ccd762cef3f` on Zig `0.17.1` with lazy `ztls`
+`v0.3.0` / AWS-LC `libssl`) provides opt-in TLS/ALPN (`zoda_dunga.serve`,
+supporting negotiated `h2` and explicit `http/1.1` fallback) and a
+loopback-only prior-knowledge `h2c` driver (`zoda_dunga.driver.serve`). The
+default `zoda.server.serve` HTTP/1.x listener and default builds remain
+unchanged and have no Dunga or TLS dependencies. See [`DUNGA.md`](DUNGA.md) for
+migration instructions, fallback policy, and the operational rollback procedure.
 
 Applications running on `zoda_dunga` preserve Zoda framework parity across
 HTTP/1.1 and HTTP/2 for decoded paths, duplicate query parameters, host
@@ -503,8 +509,11 @@ the reported 2 s target.
 
 The [streaming decision](zoda_plan.md#425-phase-2b-response-streaming-decision--issue-18)
 was buffered-only and is superseded by [ADR-0003](adr_0003_response_streaming.md). The [HTTP/2 decision](zoda_plan.md#426-phase-2c-http2-feasibility--issue-19)
-is HTTP/1.0 and HTTP/1.1 only because pinned `std.http.Server` has no HTTP/2
-server path. The transport tests pin prior-knowledge h2c rejection and lack of
-an h2c upgrade. Zoda differs from Roda in Zig's explicit allocator and slice
+keeps the default build HTTP/1.0 and HTTP/1.1 only; [ADR-0004](adr_0004_dunga_default_engine.md)
+confirms `zoda.server.serve` as the default listener while publishing Dunga
+HTTP/2 (`zoda_dunga.serve`) as an opt-in transport and keeping HTTP/3
+(`zoda_dunga.serveHttp3`) as experimental opt-in on an independent gate. The
+transport tests pin prior-knowledge h2c rejection and lack of
+an h2c upgrade on the default listener. Zoda differs from Roda in Zig's explicit allocator and slice
 lifetimes, explicit plugin registration and calls, single-cursor routing,
-buffered responses, and no implicit method fallback or runtime template engine.
+buffered-by-default responses, and no implicit method fallback or runtime template engine.

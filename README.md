@@ -9,9 +9,13 @@ Zoda is a small Zig web toolkit inspired by
 imperative code, and you extend a small core with plugins that you register
 explicitly. It targets JSON APIs and server-rendered sites.
 
-> **Status:** early development. The router, app dispatch, buffered
+> **Status:** early development. The router, app dispatch, buffered and streamed
 > responses, JSON plugin, embedded HTML templates, and a hardened HTTP/1.1 socket server are
-> implemented and tested. The roadmap is in [`zoda_plan.md`](zoda_plan.md).
+> implemented and tested. Opt-in HTTP/2 (TLS/ALPN + explicit HTTP/1.1 fallback)
+> and experimental HTTP/3 (QUIC/UDP) are available via [Dunga](DUNGA.md);
+> `zoda.server.serve` (HTTP/1.x) remains the default listener
+> ([ADR-0004](adr_0004_dunga_default_engine.md)). The roadmap is in
+> [`zoda_plan.md`](zoda_plan.md).
 
 ## Requirements
 
@@ -851,6 +855,44 @@ approaching `max_connections` and on `rejected` growth.
   that must be forcibly stopped.
 - Size `max_connections` and memory from measured peaks; a bounded body does
   not bound total process memory.
+
+### Opt-in HTTP/2 (TLS/ALPN) and experimental HTTP/3 via Dunga
+
+`zoda.server.serve` (HTTP/1.x) remains the default, zero-dependency listener
+([ADR-0004](adr_0004_dunga_default_engine.md)). For native TLS 1.3 and HTTP/2
+with explicit HTTP/1.1 fallback, build with `-Ddunga-path=<path>` against the
+pinned [Dunga](https://github.com/kamalogudah/dunga) revision in
+[`dunga-pin.json`](dunga-pin.json) (`4b14cc8c8abc2128959efb3a9c9f8ccd762cef3f`
+on Zig `0.17.1`, using lazy `ztls` `v0.3.0` / AWS-LC `libssl`):
+
+```zig
+try zoda_dunga.serve(App, gpa, io, &listener, &app, .{
+    .server = config,
+    .tls = .{
+        .certificate = .{ .files = .{
+            .cert_path = "server.pem",
+            .key_path = "server-key.pem",
+        } },
+    },
+    .protocols = .{ .http2 = true, .http1_fallback = true },
+});
+```
+
+- **Fallback policy:** Negotiated ALPN `h2` routes to Dunga; negotiated
+  `http/1.1` routes to Zoda's HTTP/1.x transport over the same TLS stream when
+  `http1_fallback = true`. Absent ALPN fails closed by default, unsupported ALPN
+  is rejected during the handshake, and malformed HTTP/2 is never downgraded to
+  HTTP/1.1 or replayed.
+- **Examples:** [`examples/dunga_tls.zig`](examples/dunga_tls.zig) (`run-dunga-tls`),
+  loopback prior-knowledge `h2c` [`examples/dunga_h2.zig`](examples/dunga_h2.zig)
+  (`run-dunga-h2`), and experimental HTTP/3 over QUIC/UDP
+  [`examples/dunga_h3.zig`](examples/dunga_h3.zig) (`run-dunga-h3`, evaluated on
+  an independent readiness gate with 0-RTT and `Alt-Svc` disabled).
+- **Full guide:** See [`DUNGA.md`](DUNGA.md) for the supported revision matrix,
+  migration steps from `zoda.server.serve`, verification commands (`test-dunga`,
+  `test-dunga-h2spec`, `test-dunga-canary`), and the operational rollback
+  procedure. See [`SUPPORTED_API.md`](SUPPORTED_API.md#opt-in-http2-dunga-parity-and-intentional-protocol-differences)
+  for HTTP/1.1 vs HTTP/2 parity and intentional protocol differences.
 
 ### Performance
 

@@ -7,6 +7,35 @@ All notable changes to Zoda are recorded here. The format follows
 
 ### Added
 
+- **Default-engine decision for Dunga HTTP/2 ([ADR-0004](adr_0004_dunga_default_engine.md)):**
+  Completed the Milestone 9 release review of HTTP/2 gates 2–7 (#129). Zoda
+  retains `zoda.server.serve` (HTTP/1.x) as the zero-dependency default
+  listener and publishes Dunga HTTP/2 (`zoda_dunga.serve` + loopback
+  `zoda_dunga.driver.serve`) as a supported opt-in transport. Published the
+  supported Zig/Dunga revision matrix, migration instructions, explicit fallback
+  policy, and operational rollback procedure in [`DUNGA.md`](DUNGA.md),
+  [`README.md`](README.md), and [`SUPPORTED_API.md`](SUPPORTED_API.md).
+- **Opt-in Dunga HTTP/2 transport (`zoda_dunga`, `-Ddunga-path=<path>`):**
+  Pinned `kamalogudah/dunga` revision in [`dunga-pin.json`](dunga-pin.json) with
+  `-Ddunga-verify-pin=true` and dedicated CI job (#122); live loopback
+  prior-knowledge `h2c` driver (`zoda_dunga.driver.serve`,
+  [`examples/dunga_h2.zig`](examples/dunga_h2.zig)) and smoke tests (#123);
+  request bodies, stream multiplexing, flow control, `BodySink`,
+  `BodyLimitRule`, `on_body_too_large`, allowlisted trailers, and resumable
+  output (#124); TLS 1.3/ALPN server (`zoda_dunga.serve`,
+  [`examples/dunga_tls.zig`](examples/dunga_tls.zig)) over lazy `ztls` v0.3.0
+  (AWS-LC `libssl`) with explicit `http/1.1` fallback and fail-closed
+  absent/unsupported ALPN (#125); verified HTTP/1.1–HTTP/2 framework parity,
+  connection/stream deadline mapping, and `server.Stats` stream counters (#126);
+  `h2spec --strict` (147/147 on `h2c` and TLS `h2`), matched TLS 1.3 `h2load`
+  benchmarking (`scripts/bench_dunga_h2.sh`), and canary observability/rollback
+  verification (`scripts/canary_rollback_dunga.sh`) (#127).
+- **Experimental opt-in HTTP/3 over QUIC/UDP (`zoda_dunga.serveHttp3`):**
+  Separate UDP driver (`src/dunga_h3_driver.zig`,
+  [`examples/dunga_h3.zig`](examples/dunga_h3.zig)) reusing Zoda's request,
+  dispatch, and response policies over Dunga's native QUIC v1 + AWS-LC
+  `SSL_QUIC_METHOD` + `dunga.http3.Engine`, with 0-RTT and `Alt-Svc` disabled
+  and an independent readiness gate from HTTP/2 (#128).
 - `Response.streamBody(status, content_type, response.BodyStream)` and
   `BodyStream.fromReader`: a handler can attach a pull source (file, reader)
   that the transport writes to the socket in 64 KiB chunks instead of
