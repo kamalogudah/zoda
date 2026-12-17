@@ -27,7 +27,7 @@ Milestone 9 (#129) requires a release review of HTTP/2 gates 2–7, compatibilit
 
 ## 3. Release Review of HTTP/2 Gates 2–7
 
-All evidence below was verified on `x86_64-linux-gnu` (Ubuntu 24.04, Linux `7.0.0-44-generic`, 8 threads) with Zig `0.17.1`, Zoda `b892207`, pinned Dunga `4b14cc8c8abc2128959efb3a9c9f8ccd762cef3f`, and `ztls` `v0.3.0` (AWS-LC `libssl`, `4acfdd9f4669d81bce21a6928ce47049fbab15d0`).
+All evidence below was verified on `x86_64-linux-gnu` (Ubuntu 24.04, Linux `7.0.0-44-generic`, 8 threads) with Zig `0.17.1`, Zoda `18934bd` (`h2spec` conformance run recorded at `b892207`), pinned Dunga `4b14cc8c8abc2128959efb3a9c9f8ccd762cef3f`, and `ztls` `v0.3.0` (AWS-LC `libssl`, `4acfdd9f4669d81bce21a6928ce47049fbab15d0`).
 
 | Gate | Issue / Commits | Scope & Verification | Status |
 | --- | --- | --- | --- |
