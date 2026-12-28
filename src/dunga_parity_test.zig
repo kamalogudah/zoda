@@ -438,7 +438,7 @@ const H2TestClient = struct {
                         const cap = try self.getOrCreateCapture(r.stream_id);
                         cap.reset = true;
                     },
-                    .ready, .peer_settings_applied, .goaway, .timeout, .closed => {},
+                    .ready, .peer_settings_applied, .window_update, .goaway, .timeout, .closed => {},
                 }
             }
             if (self.findCapture(stream_id)) |cap| {

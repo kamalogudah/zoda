@@ -331,7 +331,7 @@ pub fn SessionFor(comptime EngineType: type) type {
                 },
                 .data => |d| self.onData(d),
                 .stream_reset => |r| self.onStreamReset(r.stream_id),
-                .ready, .peer_settings_applied, .goaway, .timeout, .closed => {},
+                .ready, .peer_settings_applied, .window_update, .goaway, .timeout, .closed => {},
             }
             // Best-effort reconcile if engine closed any stream during event handling.
             _ = engine;
@@ -1580,7 +1580,7 @@ fn transfer(src: *Engine, dst: *Engine, app: ?*const App, expected: ?u16, id: u6
                 offset += d.bytes.len;
                 ended = d.end_stream;
             },
-            .ready, .peer_settings_applied => {},
+            .ready, .peer_settings_applied, .window_update => {},
             else => return error.UnexpectedEvent,
         };
     }
@@ -1790,7 +1790,7 @@ const Harness = struct {
                         const cap = try self.getOrCreateCapture(sr.stream_id);
                         cap.reset = true;
                     },
-                    .ready, .peer_settings_applied, .goaway, .timeout, .closed => {},
+                    .ready, .peer_settings_applied, .window_update, .goaway, .timeout, .closed => {},
                 }
             }
             if (r.consumed == 0) break;
@@ -1923,7 +1923,9 @@ test "M4: POST/PUT/PATCH bodies, exact-limit, oversized policies, Content-Length
         try testing.expectEqualStrings("", h.capture(s4).?.body.items);
         // Content-Length mismatch is rejected before dispatch (either 400 or Dunga RST_STREAM).
         if (h.capture(s5)) |cap5| {
-            try testing.expectEqual(@as(u16, 400), cap5.status);
+            if (!cap5.reset) {
+                try testing.expectEqual(@as(u16, 400), cap5.status);
+            }
         } else {
             try testing.expectError(error.StreamClosed, h.client.conn.stream_registry.?.getStream(@intCast(s5)));
         }

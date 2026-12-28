@@ -904,7 +904,7 @@ pub fn serveH2Stream(
         while (engine.pollEvent()) |event| {
             made_progress = true;
             switch (event) {
-                .ready, .peer_settings_applied => {},
+                .ready, .peer_settings_applied, .window_update => {},
                 .headers => |h| {
                     header_deadline_ns = null;
                     if (!h.is_trailers and h.stream_id > last_peer_stream_id) {
@@ -1421,7 +1421,7 @@ const H2Client = struct {
                     }
                     ended = d.end_stream;
                 },
-                .ready, .peer_settings_applied => {},
+                .ready, .peer_settings_applied, .window_update => {},
                 else => return error.UnexpectedEvent,
             };
             try self.flushOutput(chunk_limit);

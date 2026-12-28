@@ -40,6 +40,14 @@
             .hash = "ztls-0.3.0-kXOuzj8SDAB7mQ_mZkFaaacBRjQeumq5V_ijzOmmEaF_",
             .lazy = true,
         },
+        // Lazy Protobuf dependency used only when `-Ddunga-path` is passed
+        // (matching Dunga's pinned `Arwalk/zig-protobuf` dependency exported via
+        // `dunga.rpc.grpc`). Default HTTP/1.x builds never fetch or compile it.
+        .protobuf = .{
+            .url = "git+https://github.com/Arwalk/zig-protobuf#9ffb6acc7685d202435a8737930b57dcf0954687",
+            .hash = "protobuf-7.0.0-0e82ajSdPgC7QrlFuuvDAXOujFFJWMfX1Z3yQdTbwbMx",
+            .lazy = true,
+        },
         // See `zig fetch --save <url>` for a command-line interface for adding dependencies.
         //.example = .{
         //    // When updating this field to a new URL, be sure to delete the corresponding

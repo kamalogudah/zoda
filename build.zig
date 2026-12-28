@@ -63,6 +63,12 @@ pub fn build(b: *std.Build) void {
         const aws_lc_c = ztls_mod.import_table.get("c") orelse @panic("ztls missing AWS-LC C import");
         dunga.addImport("aws_lc_c", aws_lc_c);
 
+        const protobuf_dep = b.dependency("protobuf", .{
+            .target = target,
+            .optimize = optimize,
+        });
+        dunga.addImport("protobuf", protobuf_dep.module("protobuf"));
+
         const bridge = b.addModule("zoda_dunga", .{
             .root_source_file = b.path("src/dunga_http.zig"),
             .target = target,

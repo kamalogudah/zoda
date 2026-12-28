@@ -381,8 +381,8 @@ These gates and other conditional follow-ups are in
 
 Per [ADR-0004](adr_0004_dunga_default_engine.md), the optional `zoda_dunga`
 module (built with `-Ddunga-path=<path>` against pinned Dunga
-`4b14cc8c8abc2128959efb3a9c9f8ccd762cef3f` on Zig `0.17.1` with lazy `ztls`
-`v0.3.0` / AWS-LC `libssl`) provides opt-in TLS/ALPN (`zoda_dunga.serve`,
+`b34fcd0571e3f81d1af006dc9484a737fdb2d36b` on Zig `0.17.1` with lazy `ztls`
+`v0.3.0` / AWS-LC `libssl` and lazy `zig-protobuf` `7.0.0`) provides opt-in TLS/ALPN (`zoda_dunga.serve`,
 supporting negotiated `h2` and explicit `http/1.1` fallback) and a
 loopback-only prior-knowledge `h2c` driver (`zoda_dunga.driver.serve`). The
 default `zoda.server.serve` HTTP/1.x listener and default builds remain
