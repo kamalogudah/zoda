@@ -13,11 +13,13 @@ under an independent readiness gate.
 | --- | --- | --- |
 | **Zig** | `0.17.1` (exact pin) | [`build.zig.zon`](build.zig.zon), [`PLATFORM.md`](PLATFORM.md) |
 | **Zoda** | `main` (`v0.17.1` line) | Primary target `x86_64-linux-gnu` |
-| **Dunga** | `4b14cc8c8abc2128959efb3a9c9f8ccd762cef3f` | [`dunga-pin.json`](dunga-pin.json) |
+| **Dunga** | `b34fcd0571e3f81d1af006dc9484a737fdb2d36b` | [`dunga-pin.json`](dunga-pin.json) |
 | **TLS / QUIC (`ztls`)** | `v0.3.0` (`4acfdd9f4669d81bce21a6928ce47049fbab15d0`, AWS-LC `libssl`) | Lazy dependency in [`build.zig.zon`](build.zig.zon) |
+| **Protobuf (`zig-protobuf`)** | `7.0.0` (`9ffb6acc7685d202435a8737930b57dcf0954687`) | Lazy dependency in [`build.zig.zon`](build.zig.zon) (exported via `dunga.rpc.grpc`) |
 
 When `-Ddunga-path` is passed, `build.zig` wires Dunga's pinned `ztls` (`v0.3.0`,
-AWS-LC `libssl`) backend via a lazy `build.zig.zon` dependency. The ordinary
+AWS-LC `libssl`) and `protobuf` (`zig-protobuf` `7.0.0`) dependencies via lazy
+`build.zig.zon` entries. The ordinary
 Zoda build (`zig build`, `zig build test`) and default HTTP/1.x listener
 (`zoda.server.serve`) are unchanged and require no Dunga credentials, TLS
 toolchain, or network fetch.
@@ -210,7 +212,7 @@ HTTP/3 readiness is evaluated and published **separately from HTTP/2** (see
 
 ### Roadmap review and QUIC backend selection
 
-Per Dunga's roadmap at pinned revision `4b14cc8` (`roadmap.md` §§6–8), Dunga
+Per Dunga's roadmap at pinned revision `b34fcd0` (`roadmap.md` §§6–8), Dunga
 provides both a native Sans-I/O QUIC v1 stack (`src/quic/` + `src/tls/quic.zig`
 over AWS-LC `SSL_QUIC_METHOD` via `ztls` v0.3.0) and a Sans-I/O HTTP/3 + QPACK
 engine (`src/http3/`, `src/qpack/`). Zoda's opt-in UDP driver uses Dunga's

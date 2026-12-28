@@ -862,8 +862,9 @@ approaching `max_connections` and on `rejected` growth.
 ([ADR-0004](adr_0004_dunga_default_engine.md)). For native TLS 1.3 and HTTP/2
 with explicit HTTP/1.1 fallback, build with `-Ddunga-path=<path>` against the
 pinned [Dunga](https://github.com/kamalogudah/dunga) revision in
-[`dunga-pin.json`](dunga-pin.json) (`4b14cc8c8abc2128959efb3a9c9f8ccd762cef3f`
-on Zig `0.17.1`, using lazy `ztls` `v0.3.0` / AWS-LC `libssl`):
+[`dunga-pin.json`](dunga-pin.json) (`b34fcd0571e3f81d1af006dc9484a737fdb2d36b`
+on Zig `0.17.1`, using lazy `ztls` `v0.3.0` / AWS-LC `libssl` and lazy
+`zig-protobuf` `7.0.0`):
 
 ```zig
 try zoda_dunga.serve(App, gpa, io, &listener, &app, .{
